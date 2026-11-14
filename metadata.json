@@ -1,0 +1,8 @@
+{
+  "name": "FORPACK Gestão Industrial",
+  "description": "Painel de controle industrial para PCP, apontamento de produção por setor, estoque de matéria-prima, rastreabilidade de bobinas WIP e custos industriais.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
