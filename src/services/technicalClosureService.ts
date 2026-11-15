@@ -5,10 +5,11 @@ import {
   Insumo,
   BobinaSemiAcabada,
   StatusEvent,
+  BaixaInsumoMultipla,
 } from "../types/forpack";
 import {
   SUPABASE_URL,
-  SUPABASE_KEY,
+  getAuthHeaders,
   saveOrder,
   loadInsumos,
   loadBobinasWIP,
@@ -29,11 +30,12 @@ export interface TechnicalClosureInput {
   perdaDeclarada: number;
   divergencia: number;
   aproveitamento: number;
-  // Baixa automática de matéria-prima
+  // Baixa automática de matéria-prima (única ou múltipla pela formulação)
   darBaixaInsumo: boolean;
   insumoId?: string;
   insumoNome?: string;
   quantidadeBaixaKg: number;
+  baixasMultiplas?: BaixaInsumoMultipla[];
   // Rastreabilidade WIP
   arquivarWips: boolean;
   wipIds: string[];
@@ -123,8 +125,19 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
     divergencia: input.divergencia,
     aproveitamento: input.aproveitamento,
     insumoBaixadoId: input.darBaixaInsumo ? input.insumoId : undefined,
-    insumoBaixadoNome: input.darBaixaInsumo ? input.insumoNome : undefined,
-    quantidadeBaixadaKg: input.darBaixaInsumo ? input.quantidadeBaixaKg : undefined,
+    insumoBaixadoNome:
+      input.darBaixaInsumo && input.baixasMultiplas?.length
+        ? input.baixasMultiplas.map(b => `${b.insumoNome} (${b.quantidadeKg}kg)`).join(" + ")
+        : input.darBaixaInsumo
+        ? input.insumoNome
+        : undefined,
+    quantidadeBaixadaKg:
+      input.darBaixaInsumo && input.baixasMultiplas?.length
+        ? input.baixasMultiplas.reduce((s, b) => s + b.quantidadeKg, 0)
+        : input.darBaixaInsumo
+        ? input.quantidadeBaixaKg
+        : undefined,
+    baixasMultiplas: input.darBaixaInsumo && input.baixasMultiplas?.length ? input.baixasMultiplas : undefined,
     sobraBobinaKg: input.registrarSobra ? input.sobraPesoKg : undefined,
     sobraNumeroBobina: input.registrarSobra
       ? `BOB-SOBRA-${opLabel}-${Date.now().toString(36).slice(-3).toUpperCase()}`
@@ -154,11 +167,9 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
   try {
     await fetch(`${SUPABASE_URL}/rest/v1/pedidos_op?id=eq.${encodeURIComponent(order.id)}`, {
       method: "PATCH",
-      headers: {
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
+      headers: getAuthHeaders({
         "Content-Type": "application/json",
-      },
+      }),
       body: JSON.stringify({
         status_producao: "FINALIZADO",
         data_conclusao: now,
@@ -169,14 +180,52 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
     console.warn("Aviso ao sincronizar pedidos_op:", syncErr);
   }
 
-  // 4. Baixa de estoque da Matéria-Prima se habilitada
-  if (input.darBaixaInsumo && input.insumoId && input.quantidadeBaixaKg > 0) {
+  // 4. Baixa de estoque da Matéria-Prima (múltipla pela formulação ou única fallback)
+  if (input.darBaixaInsumo && input.baixasMultiplas && input.baixasMultiplas.length > 0) {
+    for (const item of input.baixasMultiplas) {
+      if (!item.insumoId || item.quantidadeKg <= 0) continue;
+      try {
+        const insumoRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(item.insumoId)}&select=*`,
+          { headers: getAuthHeaders() }
+        );
+        if (insumoRes.ok) {
+          const insumoData = await insumoRes.json();
+          if (insumoData.length > 0) {
+            const insumo = insumoData[0] as Insumo;
+            const novoSaldo = Math.max(0, Math.round((insumo.estoque_atual - item.quantidadeKg) * 100) / 100);
+            await fetch(`${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(item.insumoId)}`, {
+              method: "PATCH",
+              headers: getAuthHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({
+                estoque_atual: novoSaldo,
+                updated_at: new Date().toISOString(),
+              }),
+            });
+
+            await saveMovimentacaoEstoque({
+              tipo_movimento: "CONSUMO_OP",
+              tipo_item: "INSUMO",
+              item_id: insumo.id,
+              op_id: order.id,
+              setor: "EXTRUSÃO",
+              quantidade: item.quantidadeKg,
+              custo_unitario: insumo.custo_unitario_medio,
+              documento_referencia: `FECHAMENTO OP ${opLabel}`,
+              observacao: `Baixa automática pela formulação (${item.percentual}%) no fechamento da OP. Cliente: ${order.cliente}`,
+            });
+          }
+        }
+      } catch (errBaixa) {
+        console.error(`Erro na baixa do insumo ${item.insumoNome}:`, errBaixa);
+      }
+    }
+  } else if (input.darBaixaInsumo && input.insumoId && input.quantidadeBaixaKg > 0) {
     try {
-      // Busca insumo atual para decrementar
       const insumoRes = await fetch(
         `${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(input.insumoId)}&select=*`,
         {
-          headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` },
+          headers: getAuthHeaders(),
         }
       );
       if (insumoRes.ok) {
@@ -185,16 +234,13 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
           const insumo = insumoData[0] as Insumo;
           const novoSaldo = Math.max(0, insumo.estoque_atual - input.quantidadeBaixaKg);
 
-          // Atualiza saldo na tabela insumos
           await fetch(
             `${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(input.insumoId)}`,
             {
               method: "PATCH",
-              headers: {
-                apikey: SUPABASE_KEY,
-                Authorization: `Bearer ${SUPABASE_KEY}`,
+              headers: getAuthHeaders({
                 "Content-Type": "application/json",
-              },
+              }),
               body: JSON.stringify({
                 estoque_atual: novoSaldo,
                 updated_at: new Date().toISOString(),
@@ -202,7 +248,6 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
             }
           );
 
-          // Registra a movimentação auditável
           await saveMovimentacaoEstoque({
             tipo_movimento: "CONSUMO_OP",
             tipo_item: "INSUMO",

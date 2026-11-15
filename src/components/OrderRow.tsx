@@ -12,6 +12,9 @@ export function OrderRow({ order, totals, onOpen }: { order: Order; totals: Tota
         </button>
         <small className="cell-sub">
           {order.numeroOp ? `OP ${order.numeroOp} · ` : ""}
+          {order.statusEmissao === "EMITIDA"
+            ? `Emitida (Rev. ${order.revisaoAtual || "A"}) · `
+            : ""}
           {date(order.data)}
         </small>
       </td>

@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import { Order, ItemPaleteRomaneio, PaleteRomaneio } from "../types/forpack";
 import { getFullSectorDestinoName } from "../utils/formatters";
+import { getEffectiveOrderDimensions } from "../services/opTechnicalSheetService";
 export { getFullSectorDestinoName };
 
 export interface EtiquetaZebraData {
@@ -252,13 +253,13 @@ export function inferEtiquetaZebraData(
   const itemDescricao = rawItemDesc || "PRODUTO ACABADO";
 
   // 3. Extração das medidas (ex: 54X0,08, 63X0,028, 40X0,070)
-  // Prioridade absoluta: tamanho digitado pelo operador no lote/palete
+  // Prioridade: 1) tamanho digitado no lote/palete, 2) ficha técnica da Extrusão, 3) descrição/fallback
   let medidas = "";
   if (palete?.medidas && palete.medidas.trim()) {
     medidas = palete.medidas.trim().toUpperCase();
   } else {
-    const dimMatch = itemDescricao.match(/(\d+(?:[.,]\d+)?\s*[xX*]\s*\d+(?:[.,]\d+)?)/);
-    medidas = dimMatch ? dimMatch[1].replace(/\s+/g, "").toUpperCase() : "54X0,08";
+    const dims = getEffectiveOrderDimensions(order);
+    medidas = dims.medidaEtiqueta;
   }
 
   // 4. Identifica Tipo de Filme / Material

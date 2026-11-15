@@ -71,14 +71,21 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
     if (onShowNotification) onShowNotification(msg, type);
   };
 
-  const loadData = async () => {
+  const loadData = async (syncFromPaletes = false) => {
     setLoading(true);
     try {
-      // Sincroniza automaticamente paletes e bobinas pesadas na Extrusão para o estoque WIP
-      try {
-        await syncPaletesExtrusaoToWip();
-      } catch (syncErr) {
-        console.warn("Aviso ao sincronizar paletes de Extrusão:", syncErr);
+      // Sincronização completa de paletes antigos apenas sob demanda manual (economiza Egress)
+      if (syncFromPaletes) {
+        try {
+          const synced = await syncPaletesExtrusaoToWip();
+          if (synced > 0) {
+            notify(`${synced} bobina(s) sincronizada(s) dos paletes da Extrusão.`);
+          } else {
+            notify("Todas as bobinas dos paletes de Extrusão já estão sincronizadas.");
+          }
+        } catch (syncErr) {
+          console.warn("Aviso ao sincronizar paletes de Extrusão:", syncErr);
+        }
       }
 
       const [wipList, opsList] = await Promise.all([
@@ -493,12 +500,21 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
 
             <button
               type="button"
-              onClick={loadData}
+              onClick={() => loadData(false)}
               disabled={loading}
               className="h-10 px-3 text-slate-600 hover:text-indigo-600 hover:bg-slate-50 rounded-xl transition border border-slate-200 flex items-center justify-center cursor-pointer shadow-2xs active:scale-95"
               title="Atualizar pátio"
             >
               <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin text-indigo-600" : ""}`} />
+            </button>
+            <button
+              type="button"
+              onClick={() => loadData(true)}
+              disabled={loading}
+              className="h-10 px-3 text-xs font-semibold text-amber-700 bg-amber-50 hover:bg-amber-100 rounded-xl transition border border-amber-200 flex items-center justify-center cursor-pointer shadow-2xs active:scale-95 whitespace-nowrap"
+              title="Importar bobinas antigas de paletes de Extrusão ainda não lançadas no WIP"
+            >
+              <span>Sincronizar Extrusão</span>
             </button>
           </div>
 

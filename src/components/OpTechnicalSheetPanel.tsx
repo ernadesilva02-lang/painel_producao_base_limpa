@@ -1,0 +1,1411 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  FileCheck2,
+  History,
+  Layers,
+  Lock,
+  Plus,
+  Printer,
+  RefreshCw,
+  Save,
+  Trash2,
+} from "lucide-react";
+import {
+  FichaTecnica,
+  Insumo,
+  Machine,
+  OpCorteExtrusaoTipo,
+  OpFichaExtrusao,
+  OpFichaSetores,
+  OpFormulacaoItem,
+  OpRevisaoSnapshot,
+  OpTratamentoTipo,
+  Order,
+  SECTORS,
+  Sector,
+} from "../types/forpack";
+import { ResolvedPermissions } from "../services/accessControl";
+import {
+  CORTE_EXTRUSAO_LABELS,
+  TRATAMENTO_LABELS,
+  buildExtrusaoFromBom,
+  calculateBatchWeightsKg,
+  createInitialFichaSetores,
+  findPreviousOrderWithSheet,
+  getDefaultRotaByCategory,
+  getFormulacaoSumPct,
+  getNextRevisionCode,
+  validateExtrusaoForEmission,
+} from "../services/opTechnicalSheetService";
+import { printOpTechnicalSheets } from "../services/opPrintService";
+
+interface OpTechnicalSheetPanelProps {
+  order: Order;
+  allOrders: Order[];
+  machines: Machine[];
+  fichasBom: FichaTecnica[];
+  insumos: Insumo[];
+  permissions: ResolvedPermissions;
+  userDisplayName: string;
+  focusSector?: Sector;
+  saving: boolean;
+  onSaveOrder: (updatedOrder: Order) => Promise<void>;
+  onShowNotice?: (msg: string, isError?: boolean) => void;
+}
+
+export function OpTechnicalSheetPanel({
+  order,
+  allOrders,
+  machines,
+  fichasBom,
+  insumos,
+  permissions,
+  userDisplayName,
+  focusSector,
+  saving,
+  onSaveOrder,
+  onShowNotice,
+}: OpTechnicalSheetPanelProps) {
+  const isSectorOnly = permissions.role === "SETOR";
+  const hidePct = isSectorOnly;
+  const canEdit = !isSectorOnly;
+
+  const [draftFicha, setDraftFicha] = useState<OpFichaSetores>(() =>
+    order.fichaSetores
+      ? JSON.parse(JSON.stringify(order.fichaSetores))
+      : createInitialFichaSetores(order, fichasBom, insumos)
+  );
+  const [numeroOpDraft, setNumeroOpDraft] = useState(order.numeroOp || "");
+  const [creatingRevision, setCreatingRevision] = useState(false);
+  const [revisionReason, setRevisionReason] = useState("");
+  const [showHistory, setShowHistory] = useState(false);
+  const [printingMode, setPrintingMode] = useState<"ALL" | Sector | null>(null);
+
+  const initialTab: Sector = useMemo(() => {
+    const rota = draftFicha.setoresRota?.length ? draftFicha.setoresRota : getDefaultRotaByCategory(order.categoriaProduto);
+    if (focusSector && rota.includes(focusSector)) return focusSector;
+    if (focusSector) return focusSector;
+    return rota[0] || "EXTRUSÃO";
+  }, [focusSector, order.id]);
+
+  const [activeSectorTab, setActiveSectorTab] = useState<Sector>(initialTab);
+
+  // Sincroniza quando troca de OP ou setor focado
+  useEffect(() => {
+    const nextFicha = order.fichaSetores
+      ? JSON.parse(JSON.stringify(order.fichaSetores))
+      : createInitialFichaSetores(order, fichasBom, insumos);
+    setDraftFicha(nextFicha);
+    setNumeroOpDraft(order.numeroOp || "");
+    setCreatingRevision(false);
+    setRevisionReason("");
+
+    const rota = nextFicha.setoresRota?.length ? nextFicha.setoresRota : getDefaultRotaByCategory(order.categoriaProduto);
+    if (focusSector) {
+      setActiveSectorTab(focusSector);
+    } else if (!rota.includes(activeSectorTab)) {
+      setActiveSectorTab(rota[0] || "EXTRUSÃO");
+    }
+  }, [order.id, order.fichaSetores, focusSector]);
+
+  const isEmitted = order.statusEmissao === "EMITIDA";
+  const isLocked = isSectorOnly || (isEmitted && !creatingRevision);
+  const previousOrderMatch = useMemo(() => findPreviousOrderWithSheet(order, allOrders), [order, allOrders]);
+
+  const extrusao: OpFichaExtrusao = draftFicha.extrusao || {
+    pesoBatidaKg: 100,
+    formulacao: [],
+    tratamento: "SEM_TRATAMENTO",
+    corteExtrusao: "SLIT",
+  };
+
+  const formulaSum = useMemo(() => getFormulacaoSumPct(extrusao.formulacao || []), [extrusao.formulacao]);
+  const batchWeights = useMemo(
+    () => calculateBatchWeightsKg(extrusao.formulacao || [], extrusao.pesoBatidaKg || 100),
+    [extrusao.formulacao, extrusao.pesoBatidaKg]
+  );
+
+  const draftOrderForValidation: Order = useMemo(
+    () => ({
+      ...order,
+      numeroOp: numeroOpDraft.trim() || order.numeroOp,
+      fichaSetores: draftFicha,
+    }),
+    [order, numeroOpDraft, draftFicha]
+  );
+
+  const emissionValidation = useMemo(
+    () => validateExtrusaoForEmission(draftOrderForValidation),
+    [draftOrderForValidation]
+  );
+
+  const updateExtrusao = (patch: Partial<OpFichaExtrusao>) => {
+    setDraftFicha(prev => ({
+      ...prev,
+      extrusao: {
+        ...(prev.extrusao || { pesoBatidaKg: 100, formulacao: [] }),
+        ...patch,
+      },
+    }));
+  };
+
+  const toggleSectorInRoute = (sector: Sector) => {
+    if (isLocked) return;
+    setDraftFicha(prev => {
+      const current = prev.setoresRota || [];
+      const exists = current.includes(sector);
+      const next = exists
+        ? current.filter(s => s !== sector)
+        : SECTORS.filter(s => current.includes(s) || s === sector);
+      return {
+        ...prev,
+        setoresRota: next.length > 0 ? next : [sector],
+      };
+    });
+  };
+
+  const handleImportBom = () => {
+    if (isLocked) return;
+    const bom =
+      fichasBom.find(f => f.categoriaProduto === order.categoriaProduto) ||
+      fichasBom[0];
+    if (!bom) {
+      onShowNotice?.("Nenhuma ficha técnica padrão (BOM) encontrada.", true);
+      return;
+    }
+    const nextExt = buildExtrusaoFromBom(bom, insumos);
+    setDraftFicha(prev => ({
+      ...prev,
+      setoresRota: bom.setoresProcesso?.length ? [...bom.setoresProcesso] : prev.setoresRota,
+      extrusao: {
+        ...(prev.extrusao || {}),
+        ...nextExt,
+        larguraBalaoMm: prev.extrusao?.larguraBalaoMm,
+        espessuraMicras: prev.extrusao?.espessuraMicras,
+        larguraBobinaFinalMm: prev.extrusao?.larguraBobinaFinalMm,
+        pesoBobinaKg: prev.extrusao?.pesoBobinaKg,
+        comprimentoBobinaM: prev.extrusao?.comprimentoBobinaM,
+        diametroTubeteMm: prev.extrusao?.diametroTubeteMm,
+      },
+    }));
+    onShowNotice?.(`Formulação padrão "${bom.nomePadrao}" aplicada à OP.`);
+  };
+
+  const handleCopyPreviousOrder = () => {
+    if (isLocked || !previousOrderMatch?.fichaSetores) return;
+    setDraftFicha(JSON.parse(JSON.stringify(previousOrderMatch.fichaSetores)));
+    onShowNotice?.(
+      `Ficha copiada da OP ${previousOrderMatch.numeroOp || previousOrderMatch.numeroPedido || previousOrderMatch.id}.`
+    );
+  };
+
+  const handleAddFormulaRow = () => {
+    if (isLocked) return;
+    const defaultInsumo = insumos.find(i => i.categoria === "RESINA") || insumos[0];
+    const nextRow: OpFormulacaoItem = {
+      insumoId: defaultInsumo?.id,
+      insumoCodigo: defaultInsumo?.codigo,
+      insumoNome: defaultInsumo?.nome || "Resina PEBD",
+      percentual: Math.max(0, Math.round((100 - formulaSum) * 100) / 100),
+    };
+    updateExtrusao({ formulacao: [...(extrusao.formulacao || []), nextRow] });
+  };
+
+  const handleChangeFormulaInsumo = (idx: number, insumoId: string) => {
+    const selected = insumos.find(i => i.id === insumoId);
+    if (!selected) return;
+    const next = [...(extrusao.formulacao || [])];
+    next[idx] = {
+      ...next[idx],
+      insumoId: selected.id,
+      insumoCodigo: selected.codigo,
+      insumoNome: selected.nome,
+    };
+    updateExtrusao({ formulacao: next });
+  };
+
+  const handleChangeFormulaPct = (idx: number, val: string) => {
+    const num = parseFloat(val.replace(",", "."));
+    const next = [...(extrusao.formulacao || [])];
+    next[idx] = { ...next[idx], percentual: isNaN(num) ? 0 : Math.max(0, num) };
+    updateExtrusao({ formulacao: next });
+  };
+
+  const handleRemoveFormulaRow = (idx: number) => {
+    if (isLocked) return;
+    const next = (extrusao.formulacao || []).filter((_, i) => i !== idx);
+    updateExtrusao({ formulacao: next });
+  };
+
+  const handleSaveDraft = async () => {
+    if (!canEdit || saving) return;
+    const now = new Date().toISOString();
+    let historicoRevisoes = [...(order.historicoRevisoes || [])];
+    let revisaoAtual = order.revisaoAtual;
+    let emitidaEm = order.emitidaEm;
+    let emitidaPor = order.emitidaPor;
+
+    if (isEmitted && creatingRevision && order.fichaSetores) {
+      const prevRev: OpRevisaoSnapshot = {
+        revisao: order.revisaoAtual || "Rev. A",
+        data: order.emitidaEm || now,
+        autor: order.emitidaPor || userDisplayName,
+        motivo: revisionReason.trim() || "Revisão técnica solicitada pelo PCP",
+        fichaSetores: order.fichaSetores,
+      };
+      historicoRevisoes = [prevRev, ...historicoRevisoes];
+      revisaoAtual = getNextRevisionCode(order.revisaoAtual);
+      emitidaEm = now;
+      emitidaPor = userDisplayName;
+    }
+
+    const updated: Order = {
+      ...order,
+      numeroOp: numeroOpDraft.trim() || order.numeroOp,
+      fichaSetores: draftFicha,
+      statusEmissao: order.statusEmissao || "RASCUNHO",
+      revisaoAtual,
+      emitidaEm,
+      emitidaPor,
+      historicoRevisoes,
+    };
+
+    await onSaveOrder(updated);
+    setCreatingRevision(false);
+  };
+
+  const handleEmitOp = async () => {
+    if (!canEdit || saving) return;
+    if (!emissionValidation.valid) {
+      onShowNotice?.(emissionValidation.errors[0], true);
+      return;
+    }
+
+    const now = new Date().toISOString();
+    let historicoRevisoes = [...(order.historicoRevisoes || [])];
+    let nextRev = order.revisaoAtual || "Rev. A";
+
+    if (isEmitted && creatingRevision && order.fichaSetores) {
+      historicoRevisoes = [
+        {
+          revisao: order.revisaoAtual || "Rev. A",
+          data: order.emitidaEm || now,
+          autor: order.emitidaPor || userDisplayName,
+          motivo: revisionReason.trim() || "Revisão técnica da OP",
+          fichaSetores: order.fichaSetores,
+        },
+        ...historicoRevisoes,
+      ];
+      nextRev = getNextRevisionCode(order.revisaoAtual);
+    }
+
+    const updated: Order = {
+      ...order,
+      numeroOp: numeroOpDraft.trim() || order.numeroOp,
+      statusEmissao: "EMITIDA",
+      revisaoAtual: nextRev,
+      emitidaEm: now,
+      emitidaPor: userDisplayName,
+      fichaSetores: draftFicha,
+      historicoRevisoes,
+    };
+
+    await onSaveOrder(updated);
+    setCreatingRevision(false);
+  };
+
+  const handlePrint = async (mode: "ALL" | Sector) => {
+    setPrintingMode(mode);
+    try {
+      await printOpTechnicalSheets({
+        order: draftOrderForValidation,
+        machines,
+        mode,
+        hideFormulationPct: hidePct,
+      });
+    } catch (err) {
+      onShowNotice?.(err instanceof Error ? err.message : "Erro ao gerar impressão da OP.", true);
+    } finally {
+      setPrintingMode(null);
+    }
+  };
+
+  const routeSectors = draftFicha.setoresRota?.length
+    ? draftFicha.setoresRota
+    : getDefaultRotaByCategory(order.categoriaProduto);
+
+  // Setores visíveis nas abas: operador de setor vê a rota ou foco do seu setor
+  const visibleSectorTabs: Sector[] = isSectorOnly && focusSector
+    ? [focusSector]
+    : Array.from(new Set([...routeSectors, ...(focusSector ? [focusSector] : [])]));
+
+  return (
+    <div className="space-y-4 text-xs">
+      {/* Cabeçalho de Status & Ações Rápidas */}
+      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              <span>Ficha Técnica da OP</span>
+              <span>·</span>
+              <span className={isEmitted ? "text-emerald-700" : "text-amber-700"}>
+                {isEmitted ? `Emitida (${order.revisaoAtual || "Rev. A"})` : "Rascunho"}
+              </span>
+            </div>
+            <p className="text-slate-600 text-[11px]">
+              {isSectorOnly
+                ? "Visualização operacional · Pesagem por batida liberada (percentuais ocultos)."
+                : isLocked
+                ? "OP emitida e congelada para produção. Para alterar, crie uma nova revisão."
+                : "Defina parâmetros por setor, valide a formulação em 100% e emita a OP para impressão."}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {!isSectorOnly && (
+              <button
+                type="button"
+                onClick={() => handlePrint("ALL")}
+                disabled={printingMode !== null}
+                className="h-9 px-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg transition inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Printer size={14} />
+                <span>{printingMode === "ALL" ? "Preparando..." : "Imprimir Tudo (A4)"}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => handlePrint(activeSectorTab)}
+              disabled={printingMode !== null}
+              className="h-9 px-3 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-semibold rounded-lg transition inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Printer size={14} />
+              <span>
+                {printingMode === activeSectorTab ? "Preparando..." : `Imprimir Só ${activeSectorTab}`}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        {/* Barra de ferramentas PCP / ADMIN */}
+        {canEdit && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-200">
+            <div className="flex flex-wrap items-center gap-2">
+              {!isLocked && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleImportBom}
+                    className="h-8 px-2.5 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Layers size={13} />
+                    <span>Importar da BOM Padrão</span>
+                  </button>
+                  {previousOrderMatch && (
+                    <button
+                      type="button"
+                      onClick={handleCopyPreviousOrder}
+                      className="h-8 px-2.5 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                    >
+                      <Copy size={13} />
+                      <span>
+                        Repetir da OP {previousOrderMatch.numeroOp || previousOrderMatch.numeroPedido || previousOrderMatch.id}
+                      </span>
+                    </button>
+                  )}
+                </>
+              )}
+
+              {isEmitted && !creatingRevision && (
+                <button
+                  type="button"
+                  onClick={() => setCreatingRevision(true)}
+                  className="h-8 px-3 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded-lg font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                >
+                  <RefreshCw size={13} />
+                  <span>Criar Nova Revisão ({getNextRevisionCode(order.revisaoAtual)})</span>
+                </button>
+              )}
+            </div>
+
+            {order.historicoRevisoes && order.historicoRevisoes.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowHistory(h => !h)}
+                className="h-8 px-2.5 text-slate-600 hover:text-slate-900 bg-white border border-slate-200 rounded-lg font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <History size={13} />
+                <span>Revisões ({order.historicoRevisoes.length})</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {creatingRevision && (
+          <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 space-y-1.5">
+            <label className="block text-[11px] font-bold text-amber-900">
+              Motivo da nova revisão ({getNextRevisionCode(order.revisaoAtual)})
+            </label>
+            <input
+              type="text"
+              value={revisionReason}
+              onChange={e => setRevisionReason(e.target.value)}
+              placeholder="Ex.: Ajuste de espessura ou troca de masterbatch"
+              className="w-full px-2.5 py-1.5 bg-white border border-amber-300 rounded-md text-xs text-slate-900"
+            />
+          </div>
+        )}
+
+        {showHistory && order.historicoRevisoes && order.historicoRevisoes.length > 0 && (
+          <div className="bg-white border border-slate-200 rounded-lg p-2.5 space-y-1.5">
+            <div className="text-[11px] font-bold text-slate-700">Histórico de Revisões Arquivadas</div>
+            {order.historicoRevisoes.map((rev, i) => (
+              <div
+                key={`${rev.revisao}-${i}`}
+                className="flex items-center justify-between text-[11px] text-slate-600 py-1 border-t border-slate-100"
+              >
+                <div>
+                  <strong className="text-slate-900">{rev.revisao}</strong> · {rev.autor}
+                  {rev.motivo ? ` — ${rev.motivo}` : ""}
+                </div>
+                <span className="font-mono tabular-nums text-slate-500">
+                  {new Date(rev.data).toLocaleDateString("pt-BR")}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Número da OP + Rota de Setores (somente PCP/ADMIN) */}
+      {canEdit && (
+        <div className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Número da OP (obrigatório p/ emitir)
+              </label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={numeroOpDraft}
+                onChange={e => setNumeroOpDraft(e.target.value)}
+                placeholder="Ex.: 9712"
+                className="w-full h-9 px-3 bg-white disabled:bg-slate-100 border border-slate-300 rounded-lg font-mono font-bold text-slate-900"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Rota de Setores da OP (define as folhas impressas)
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {SECTORS.map(sec => {
+                  const active = routeSectors.includes(sec);
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      disabled={isLocked}
+                      onClick={() => toggleSectorInRoute(sec)}
+                      className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold border transition whitespace-nowrap ${
+                        active
+                          ? "bg-blue-600 text-white border-blue-600"
+                          : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                      } ${isLocked ? "opacity-75 cursor-not-allowed" : "cursor-pointer"}`}
+                    >
+                      {sec}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Abas dos Setores */}
+      <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
+        {visibleSectorTabs.map(sec => (
+          <button
+            key={sec}
+            type="button"
+            onClick={() => setActiveSectorTab(sec)}
+            className={`px-3 py-1.5 rounded-md text-xs font-semibold transition whitespace-nowrap shrink-0 cursor-pointer ${
+              activeSectorTab === sec
+                ? "bg-white text-slate-900 shadow-xs"
+                : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            {sec}
+          </button>
+        ))}
+      </div>
+
+      {/* CONTEÚDO: EXTRUSÃO */}
+      {activeSectorTab === "EXTRUSÃO" && (
+        <div className="space-y-4">
+          {/* Bloco 1: Formulação & Pesagem por Batida */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+              <div>
+                <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                  {hidePct ? "Receita de Mistura (Pesagem por Batida)" : "Formulação de Matéria-Prima (Extrusão)"}
+                </h4>
+                <p className="text-[11px] text-slate-500">
+                  {hidePct
+                    ? "Informe o peso da batida para conferir os quilos exatos de cada matéria-prima."
+                    : "Selecione os insumos reais cadastrados. A soma deve fechar em 100,0%."}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                  Peso da Batida (kg):
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step={5}
+                  disabled={isSectorOnly ? false : isLocked}
+                  value={extrusao.pesoBatidaKg ?? 100}
+                  onChange={e => updateExtrusao({ pesoBatidaKg: Math.max(1, parseFloat(e.target.value) || 100) })}
+                  className="w-20 h-8 px-2 bg-slate-50 border border-slate-300 rounded-md text-right font-mono font-bold text-slate-900 tabular-nums"
+                />
+              </div>
+            </div>
+
+            {/* Alerta de soma 100% (apenas para PCP / ADMIN) */}
+            {!hidePct && (
+              <div
+                className={`flex items-center justify-between px-3 py-2 rounded-lg border text-[11px] font-semibold ${
+                  Math.abs(formulaSum - 100) <= 0.05
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                    : "bg-red-50 border-red-200 text-red-800"
+                }`}
+              >
+                <div className="flex items-center gap-1.5">
+                  {Math.abs(formulaSum - 100) <= 0.05 ? (
+                    <CheckCircle2 size={14} />
+                  ) : (
+                    <AlertTriangle size={14} />
+                  )}
+                  <span>
+                    Soma da Formulação:{" "}
+                    <strong className="font-mono tabular-nums">{formulaSum.toFixed(1)}%</strong>
+                    {Math.abs(formulaSum - 100) > 0.05 &&
+                      ` (diferença de ${(100 - formulaSum).toFixed(1)}%)`}
+                  </span>
+                </div>
+                {!isLocked && (
+                  <button
+                    type="button"
+                    onClick={handleAddFormulaRow}
+                    className="h-7 px-2.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-md font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                  >
+                    <Plus size={12} />
+                    <span>Adicionar Insumo</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Tabela da Formulação */}
+            <div className="overflow-x-auto border border-slate-200 rounded-lg">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                    <th className="py-2 px-3">Insumo / Matéria-Prima</th>
+                    {!hidePct && <th className="py-2 px-3 text-right w-28">Proporção (%)</th>}
+                    <th className="py-2 px-3 text-right w-32">Qtd p/ Batida</th>
+                    {!hidePct && !isLocked && <th className="py-2 px-2 w-10" />}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {batchWeights.length === 0 ? (
+                    <tr>
+                      <td colSpan={hidePct ? 2 : 4} className="py-5 px-3 text-center text-slate-500">
+                        {hidePct
+                          ? "Nenhuma formulação cadastrada pelo PCP para esta OP."
+                          : "Nenhum insumo na formulação. Importe da BOM Padrão ou adicione insumos manualmente."}
+                      </td>
+                    </tr>
+                  ) : (
+                    batchWeights.map((row, idx) => (
+                      <tr key={idx} className="hover:bg-slate-50/60">
+                        <td className="py-2 px-3 font-medium text-slate-900">
+                          {hidePct || isLocked ? (
+                            <div>
+                              <span>{row.insumoNome}</span>
+                              {row.insumoCodigo && (
+                                <span className="ml-2 font-mono text-[11px] text-slate-500">
+                                  {row.insumoCodigo}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <select
+                              value={row.insumoId || ""}
+                              onChange={e => handleChangeFormulaInsumo(idx, e.target.value)}
+                              className="w-full h-8 px-2 bg-white border border-slate-300 rounded-md text-xs text-slate-900"
+                            >
+                              <option value="">{row.insumoNome || "Selecione o insumo"}</option>
+                              {insumos.map(ins => (
+                                <option key={ins.id} value={ins.id}>
+                                  {ins.codigo ? `${ins.codigo} — ` : ""}
+                                  {ins.nome} (Saldo: {Number(ins.estoque_atual || 0).toLocaleString("pt-BR")} {ins.unidade_medida})
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </td>
+
+                        {!hidePct && (
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {isLocked ? (
+                              <span className="font-semibold">{row.percentual.toFixed(1)}%</span>
+                            ) : (
+                              <input
+                                type="number"
+                                min={0}
+                                max={100}
+                                step="0.1"
+                                value={row.percentual}
+                                onChange={e => handleChangeFormulaPct(idx, e.target.value)}
+                                className="w-20 h-8 px-2 bg-white border border-slate-300 rounded-md text-right font-mono font-semibold text-slate-900"
+                              />
+                            )}
+                          </td>
+                        )}
+
+                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 tabular-nums">
+                          {row.kgPorBatida.toLocaleString("pt-BR", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 3,
+                          })}{" "}
+                          kg
+                        </td>
+
+                        {!hidePct && !isLocked && (
+                          <td className="py-2 px-2 text-right">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveFormulaRow(idx)}
+                              className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                              title="Remover linha"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Bloco 2: Parâmetros Dimensionais e Máquina (Extrusão) */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide border-b border-slate-100 pb-2">
+              Especificações Técnicas de Extrusão
+            </h4>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Largura do Balão (mm)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  disabled={isLocked}
+                  value={extrusao.larguraBalaoMm ?? ""}
+                  onChange={e => updateExtrusao({ larguraBalaoMm: parseFloat(e.target.value) || undefined })}
+                  placeholder="Ex.: 540"
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Espessura (µm) *
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  disabled={isLocked}
+                  value={extrusao.espessuraMicras ?? ""}
+                  onChange={e => updateExtrusao({ espessuraMicras: parseFloat(e.target.value) || undefined })}
+                  placeholder="Ex.: 80"
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Largura Bobina Final (mm) *
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  disabled={isLocked}
+                  value={extrusao.larguraBobinaFinalMm ?? ""}
+                  onChange={e => updateExtrusao({ larguraBobinaFinalMm: parseFloat(e.target.value) || undefined })}
+                  placeholder="Ex.: 540"
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Peso da Bobina Final (kg) *
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="0.5"
+                  disabled={isLocked}
+                  value={extrusao.pesoBobinaKg ?? ""}
+                  onChange={e => updateExtrusao({ pesoBobinaKg: parseFloat(e.target.value) || undefined })}
+                  placeholder="Ex.: 45"
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Comprimento da Bobina (m)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="10"
+                  disabled={isLocked}
+                  value={extrusao.comprimentoBobinaM ?? ""}
+                  onChange={e => updateExtrusao({ comprimentoBobinaM: parseFloat(e.target.value) || undefined })}
+                  placeholder="Ex.: 1200"
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Diâmetro do Tubete (mm)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  disabled={isLocked}
+                  value={extrusao.diametroTubeteMm ?? ""}
+                  onChange={e => updateExtrusao({ diametroTubeteMm: parseFloat(e.target.value) || undefined })}
+                  placeholder="Ex.: 76 (3 pol.)"
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Tratamento Corona *
+                </label>
+                <select
+                  disabled={isLocked}
+                  value={extrusao.tratamento || "SEM_TRATAMENTO"}
+                  onChange={e => updateExtrusao({ tratamento: e.target.value as OpTratamentoTipo })}
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+                >
+                  {(Object.keys(TRATAMENTO_LABELS) as OpTratamentoTipo[]).map(k => (
+                    <option key={k} value={k}>
+                      {TRATAMENTO_LABELS[k]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Corte na Extrusão *
+                </label>
+                <select
+                  disabled={isLocked}
+                  value={extrusao.corteExtrusao || "SLIT"}
+                  onChange={e => updateExtrusao({ corteExtrusao: e.target.value as OpCorteExtrusaoTipo })}
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+                >
+                  {(Object.keys(CORTE_EXTRUSAO_LABELS) as OpCorteExtrusaoTipo[]).map(k => (
+                    <option key={k} value={k}>
+                      {CORTE_EXTRUSAO_LABELS[k]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  Velocidade Planejada (kg/h)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="1"
+                  disabled={isLocked}
+                  value={extrusao.velocidadePlanejadaKgH ?? ""}
+                  onChange={e => updateExtrusao({ velocidadePlanejadaKgH: parseFloat(e.target.value) || undefined })}
+                  placeholder="Ex.: 65"
+                  className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Observações para o Operador (Extrusão)
+              </label>
+              <textarea
+                rows={2}
+                disabled={isLocked}
+                value={extrusao.observacoes ?? ""}
+                onChange={e => updateExtrusao({ observacoes: e.target.value })}
+                placeholder="Ex.: Usar corona lado externo, controlar largura no corte slit, bobinas de 45 kg."
+                className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg text-xs text-slate-900"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CONTEÚDO: IMPRESSÃO */}
+      {activeSectorTab === "IMPRESSÃO" && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide border-b border-slate-100 pb-2">
+            Ficha Técnica de Impressão
+          </h4>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Número de Cores</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.impressao?.numCores ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), numCores: parseInt(e.target.value) || undefined },
+                  }))
+                }
+                placeholder="Ex.: 4"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Clichê</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.impressao?.codigoCliche ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), codigoCliche: e.target.value },
+                  }))
+                }
+                placeholder="Código / posição"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Passo (mm)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.impressao?.passoMm ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), passoMm: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                placeholder="Ex.: 420"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Largura Impressão (mm)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.impressao?.larguraImpressaoMm ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), larguraImpressaoMm: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Sentido Bobinamento</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.impressao?.sentidoBobinamento ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), sentidoBobinamento: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: Desbobina p/ fora"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Velocidade (kg/h)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.impressao?.velocidadePlanejadaKgH ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), velocidadePlanejadaKgH: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">Cores / Tintas</label>
+            <input
+              type="text"
+              disabled={isLocked}
+              value={draftFicha.impressao?.coresTintas ?? ""}
+              onChange={e =>
+                setDraftFicha(p => ({
+                  ...p,
+                  impressao: { ...(p.impressao || {}), coresTintas: e.target.value },
+                }))
+              }
+              placeholder="Ex.: Branco, Cyan, Magenta, Preto"
+              className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">Observações (Impressão)</label>
+            <textarea
+              rows={2}
+              disabled={isLocked}
+              value={draftFicha.impressao?.observacoes ?? ""}
+              onChange={e =>
+                setDraftFicha(p => ({
+                  ...p,
+                  impressao: { ...(p.impressao || {}), observacoes: e.target.value },
+                }))
+              }
+              className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* CONTEÚDO: LAMINAÇÃO */}
+      {activeSectorTab === "LAMINAÇÃO" && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide border-b border-slate-100 pb-2">
+            Ficha Técnica de Laminação
+          </h4>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Estrutura (Filmes)</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.estruturaFilmes ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    laminacao: { ...(p.laminacao || {}), estruturaFilmes: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: PET 12µm + PEBD 60µm"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Adesivo</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.adesivo ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    laminacao: { ...(p.laminacao || {}), adesivo: e.target.value },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Gramatura (g/m²)</label>
+              <input
+                type="number"
+                step="0.1"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.gramaturaAdesivoGm2 ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    laminacao: { ...(p.laminacao || {}), gramaturaAdesivoGm2: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Tempo de Cura (h)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.tempoCuraHoras ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    laminacao: { ...(p.laminacao || {}), tempoCuraHoras: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Velocidade (kg/h)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.velocidadePlanejadaKgH ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    laminacao: { ...(p.laminacao || {}), velocidadePlanejadaKgH: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">Observações (Laminação)</label>
+            <textarea
+              rows={2}
+              disabled={isLocked}
+              value={draftFicha.laminacao?.observacoes ?? ""}
+              onChange={e =>
+                setDraftFicha(p => ({
+                  ...p,
+                  laminacao: { ...(p.laminacao || {}), observacoes: e.target.value },
+                }))
+              }
+              className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* CONTEÚDO: REBOBINADEIRA */}
+      {activeSectorTab === "REBOBINADEIRA" && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide border-b border-slate-100 pb-2">
+            Ficha Técnica de Rebobinadeira
+          </h4>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Largura Final (mm)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.rebobinadeira?.larguraFinalMm ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    rebobinadeira: { ...(p.rebobinadeira || {}), larguraFinalMm: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Peso / Metragem Bobina</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.rebobinadeira?.pesoOuMetragemBobina ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    rebobinadeira: { ...(p.rebobinadeira || {}), pesoOuMetragemBobina: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: 45 kg ou 1.000 m"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Diâmetro Externo Máx. (mm)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.rebobinadeira?.diametroExternoMaxMm ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    rebobinadeira: { ...(p.rebobinadeira || {}), diametroExternoMaxMm: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Tubete (mm)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.rebobinadeira?.diametroTubeteMm ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    rebobinadeira: { ...(p.rebobinadeira || {}), diametroTubeteMm: parseFloat(e.target.value) || undefined },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Regras de Emenda</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.rebobinadeira?.regrasEmenda ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    rebobinadeira: { ...(p.rebobinadeira || {}), regrasEmenda: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: Máximo 1 emenda identificada com fita colorida"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">Observações (Rebobinadeira)</label>
+            <textarea
+              rows={2}
+              disabled={isLocked}
+              value={draftFicha.rebobinadeira?.observacoes ?? ""}
+              onChange={e =>
+                setDraftFicha(p => ({
+                  ...p,
+                  rebobinadeira: { ...(p.rebobinadeira || {}), observacoes: e.target.value },
+                }))
+              }
+              className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* CONTEÚDO: CORTE */}
+      {activeSectorTab === "CORTE" && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide border-b border-slate-100 pb-2">
+            Ficha Técnica de Corte e Solda
+          </h4>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Medidas do Saco</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.corte?.medidasSaco ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    corte: { ...(p.corte || {}), medidasSaco: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: 40 x 60 cm"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Tipo de Solda</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.corte?.tipoSolda ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    corte: { ...(p.corte || {}), tipoSolda: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: Fundo / Lateral"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Picote ou Furo</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.corte?.picoteOuFuro ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    corte: { ...(p.corte || {}), picoteOuFuro: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: Sem furo / 2 furos 6mm"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Qtd por Pacote</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.corte?.qtdPorPacote ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    corte: { ...(p.corte || {}), qtdPorPacote: parseInt(e.target.value) || undefined },
+                  }))
+                }
+                placeholder="Ex.: 100"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Embalagem</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.corte?.embalagem ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    corte: { ...(p.corte || {}), embalagem: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: Fardo transparente de 10 pacotes"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 mb-1">Observações (Corte e Solda)</label>
+            <textarea
+              rows={2}
+              disabled={isLocked}
+              value={draftFicha.corte?.observacoes ?? ""}
+              onChange={e =>
+                setDraftFicha(p => ({
+                  ...p,
+                  corte: { ...(p.corte || {}), observacoes: e.target.value },
+                }))
+              }
+              className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Checklist de emissão e ações de gravação (apenas PCP / ADMIN) */}
+      {canEdit && !isLocked && (
+        <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">
+          {!emissionValidation.valid && (
+            <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-1">
+              <div className="text-[11px] font-bold text-amber-900 flex items-center gap-1.5">
+                <AlertTriangle size={13} />
+                <span>Pendências obrigatórias para Emitir a OP:</span>
+              </div>
+              <ul className="list-disc pl-4 text-[11px] text-amber-800 space-y-0.5">
+                {emissionValidation.errors.map((err, i) => (
+                  <li key={i}>{err}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {creatingRevision ? (
+              <button
+                type="button"
+                onClick={() => setCreatingRevision(false)}
+                disabled={saving}
+                className="h-9 px-3 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg font-semibold cursor-pointer"
+              >
+                Cancelar Revisão
+              </button>
+            ) : (
+              <span className="text-[11px] text-slate-500">
+                Salve como rascunho a qualquer momento ou emita quando todos os dados estiverem conferidos.
+              </span>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSaveDraft}
+                className="h-9 px-4 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-lg font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Save size={14} />
+                <span>{saving ? "Salvando..." : creatingRevision ? "Salvar Nova Revisão" : "Salvar Rascunho"}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={saving || !emissionValidation.valid}
+                onClick={handleEmitOp}
+                className="h-9 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-lg font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <FileCheck2 size={14} />
+                <span>
+                  {creatingRevision
+                    ? `Emitir ${getNextRevisionCode(order.revisaoAtual)}`
+                    : isEmitted
+                    ? "Reemitir OP"
+                    : "Emitir OP"}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {canEdit && isLocked && (
+        <div className="flex items-center gap-2 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+          <Lock size={13} />
+          <span>
+            OP emitida em{" "}
+            {order.emitidaEm
+              ? new Date(order.emitidaEm).toLocaleString("pt-BR", { timeZone: "America/Fortaleza" })
+              : "data não registrada"}
+            {order.emitidaPor ? ` por ${order.emitidaPor}` : ""}. Use “Criar Nova Revisão” para alterar.
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}

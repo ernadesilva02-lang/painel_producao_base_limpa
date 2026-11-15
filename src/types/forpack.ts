@@ -20,6 +20,14 @@ export type LaudoTecnico = {
   observacoesQualidade?: string;
 };
 
+export type BaixaInsumoMultipla = {
+  insumoId: string;
+  insumoCodigo?: string;
+  insumoNome: string;
+  percentual: number;
+  quantidadeKg: number;
+};
+
 export type ClosureSnapshot = {
   responsavel: string;
   observacao?: string;
@@ -33,6 +41,7 @@ export type ClosureSnapshot = {
   insumoBaixadoId?: string;
   insumoBaixadoNome?: string;
   quantidadeBaixadaKg?: number;
+  baixasMultiplas?: BaixaInsumoMultipla[];
   sobraBobinaKg?: number;
   sobraNumeroBobina?: string;
   laudoTecnico?: LaudoTecnico;
@@ -56,6 +65,93 @@ export type ProductCategory =
   | "FILME_LAMINADO"
   | "NAO_CLASSIFICADO";
 
+export type OpStatusEmissao = "RASCUNHO" | "EMITIDA";
+
+export type OpTratamentoTipo = "SEM_TRATAMENTO" | "INTERNO" | "EXTERNO";
+
+export type OpCorteExtrusaoTipo = "SLIT" | "GILETE" | "NENHUM";
+
+export type OpFormulacaoItem = {
+  insumoId?: string;
+  insumoCodigo?: string;
+  insumoNome: string;
+  percentual: number;
+};
+
+export type OpFichaExtrusao = {
+  pesoBatidaKg?: number;
+  formulacao: OpFormulacaoItem[];
+  larguraBalaoMm?: number;
+  espessuraMicras?: number;
+  larguraBobinaFinalMm?: number;
+  comprimentoBobinaM?: number;
+  pesoBobinaKg?: number;
+  diametroTubeteMm?: number;
+  tratamento?: OpTratamentoTipo;
+  tratamentoDinas?: number;
+  corteExtrusao?: OpCorteExtrusaoTipo;
+  velocidadePlanejadaKgH?: number;
+  observacoes?: string;
+};
+
+export type OpFichaImpressao = {
+  numCores?: number;
+  coresTintas?: string;
+  codigoCliche?: string;
+  passoMm?: number;
+  larguraImpressaoMm?: number;
+  sentidoBobinamento?: string;
+  tratamento?: OpTratamentoTipo;
+  velocidadePlanejadaKgH?: number;
+  observacoes?: string;
+};
+
+export type OpFichaLaminacao = {
+  estruturaFilmes?: string;
+  adesivo?: string;
+  gramaturaAdesivoGm2?: number;
+  tempoCuraHoras?: number;
+  velocidadePlanejadaKgH?: number;
+  observacoes?: string;
+};
+
+export type OpFichaRebobinadeira = {
+  larguraFinalMm?: number;
+  pesoOuMetragemBobina?: string;
+  diametroExternoMaxMm?: number;
+  diametroTubeteMm?: number;
+  regrasEmenda?: string;
+  velocidadePlanejadaKgH?: number;
+  observacoes?: string;
+};
+
+export type OpFichaCorte = {
+  medidasSaco?: string;
+  tipoSolda?: string;
+  picoteOuFuro?: string;
+  qtdPorPacote?: number;
+  embalagem?: string;
+  velocidadePlanejadaKgH?: number;
+  observacoes?: string;
+};
+
+export type OpFichaSetores = {
+  setoresRota: Sector[];
+  extrusao?: OpFichaExtrusao;
+  impressao?: OpFichaImpressao;
+  laminacao?: OpFichaLaminacao;
+  rebobinadeira?: OpFichaRebobinadeira;
+  corte?: OpFichaCorte;
+};
+
+export type OpRevisaoSnapshot = {
+  revisao: string;
+  data: string;
+  autor: string;
+  motivo?: string;
+  fichaSetores: OpFichaSetores;
+};
+
 export type Order = {
   id: string;
   numeroOp?: string;
@@ -76,6 +172,12 @@ export type Order = {
   dataChegadaCliche?: string;
   fechamento?: ClosureSnapshot;
   historicoStatus?: StatusEvent[];
+  statusEmissao?: OpStatusEmissao;
+  revisaoAtual?: string;
+  emitidaEm?: string;
+  emitidaPor?: string;
+  fichaSetores?: OpFichaSetores;
+  historicoRevisoes?: OpRevisaoSnapshot[];
 };
 
 export type Production = {
@@ -100,6 +202,7 @@ export type Production = {
   perdasAparasTotalKg?: number;
   rendimentoPercentual?: number;
   totalEntradaWipKg?: number;
+  registradoPor?: string;
   _key?: string;
   _updatedAt?: string;
 };
@@ -109,6 +212,17 @@ export type Totals = Record<string, number>;
 export type RegistryKind = "operadores" | "clientes" | "produtos" | "materiais" | "maquinas";
 
 export type RegistryData = Record<RegistryKind, string[]>;
+
+export type UserRole = "ADMIN" | "PCP" | "SETOR";
+
+export type UserAccessProfile = {
+  email: string;
+  name?: string;
+  role: UserRole;
+  setor?: Sector;
+  ativo: boolean;
+  updatedAt?: string;
+};
 
 export const PRODUCT_CATEGORIES: { value: ProductCategory; label: string }[] = [
   { value: "SACO_LISO", label: "Saco liso" },

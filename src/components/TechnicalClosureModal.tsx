@@ -16,6 +16,10 @@ import {
   executeTechnicalClosure,
 } from "../services/technicalClosureService";
 import {
+  buildMultiResinDeductions,
+  getEffectiveOrderDimensions,
+} from "../services/opTechnicalSheetService";
+import {
   ShieldCheck,
   CheckCircle2,
   FileText,
@@ -95,11 +99,12 @@ export function TechnicalClosureModal({
   );
   const [lote, setLote] = useState(existingLaudo?.lote || `LT-${new Date().getFullYear()}-${opLabel}`);
   const [inspetor, setInspetor] = useState(existingLaudo?.inspetor || "Ernade Silva");
+  const sheetDims = useMemo(() => getEffectiveOrderDimensions(order), [order]);
   const [espessuraConferida, setEspessuraConferida] = useState<number | undefined>(
-    existingLaudo?.espessuraConferidaMicras || 60
+    existingLaudo?.espessuraConferidaMicras || sheetDims.espessuraMicras || 60
   );
   const [larguraConferida, setLarguraConferida] = useState<number | undefined>(
-    existingLaudo?.larguraConferidaMm || 450
+    existingLaudo?.larguraConferidaMm || sheetDims.larguraMm || 450
   );
   const [resistenciaSolda, setResistenciaSolda] = useState<"APROVADO" | "RESSALVA" | "REPROVADO">(
     existingLaudo?.resistenciaTracaoSolda || "APROVADO"
@@ -159,6 +164,11 @@ export function TechnicalClosureModal({
     return insumos.find(i => i.id === selectedInsumoId);
   }, [insumos, selectedInsumoId]);
 
+  const multiDeductions = useMemo(
+    () => buildMultiResinDeductions(order, quantidadeBaixaKg, insumos),
+    [order, quantidadeBaixaKg, insumos]
+  );
+
   // Função para executar o fechamento
   const handleConfirmClosure = async () => {
     if (!responsavel.trim()) {
@@ -197,6 +207,7 @@ export function TechnicalClosureModal({
         insumoId: darBaixaInsumo ? selectedInsumoId : undefined,
         insumoNome: selectedInsumo ? selectedInsumo.nome : undefined,
         quantidadeBaixaKg: darBaixaInsumo ? quantidadeBaixaKg : 0,
+        baixasMultiplas: darBaixaInsumo && multiDeductions.length > 0 ? multiDeductions : undefined,
         arquivarWips,
         wipIds: wipBobinas.map(b => b.id),
         registrarSobra,
@@ -544,46 +555,107 @@ export function TechnicalClosureModal({
                     </div>
 
                     {darBaixaInsumo && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
-                        <div>
-                          <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                            Insumo a ser Baixado
-                          </label>
-                          <select
-                            value={selectedInsumoId}
-                            onChange={e => setSelectedInsumoId(e.target.value)}
-                            className="w-full text-xs font-semibold px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                          >
-                            {insumos.map(i => (
-                              <option key={i.id} value={i.id}>
-                                [{i.codigo}] {i.nome} (Estoque: {i.estoque_atual.toFixed(0)} {i.unidade_medida})
-                              </option>
-                            ))}
-                          </select>
-                          {selectedInsumo && (
-                            <p className="text-[11px] text-slate-500 mt-1">
-                              Saldo Atual: <strong>{selectedInsumo.estoque_atual.toFixed(1)} kg</strong> • Custo Médio: R$ {selectedInsumo.custo_unitario_medio.toFixed(2)}/kg
-                            </p>
-                          )}
-                        </div>
+                      <div className="space-y-4 pt-2 border-t border-slate-100">
+                        {multiDeductions.length > 0 ? (
+                          <div className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-emerald-800">
+                                Baixa proporcional pela Formulação da Ficha Técnica ({multiDeductions.length} insumos)
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <label className="text-xs font-semibold text-slate-700">Peso Total Base (Kg):</label>
+                                <input
+                                  type="number"
+                                  step="0.1"
+                                  value={quantidadeBaixaKg}
+                                  onChange={e => setQuantidadeBaixaKg(parseFloat(e.target.value) || 0)}
+                                  className="w-28 text-xs font-mono font-bold px-2.5 py-1.5 bg-slate-50 border border-slate-300 rounded-lg text-right"
+                                />
+                              </div>
+                            </div>
 
-                        <div>
-                          <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                            Quantidade a Baixar (Kg)
-                          </label>
-                          <input
-                            type="number"
-                            step="0.1"
-                            value={quantidadeBaixaKg}
-                            onChange={e => setQuantidadeBaixaKg(parseFloat(e.target.value) || 0)}
-                            className="w-full text-xs font-mono font-bold px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                          />
-                          {selectedInsumo && (
-                            <p className="text-[11px] text-indigo-700 font-semibold mt-1">
-                              Saldo Projetado após Baixa: {(selectedInsumo.estoque_atual - quantidadeBaixaKg).toFixed(1)} kg
-                            </p>
-                          )}
-                        </div>
+                            <div className="border border-slate-200 rounded-lg overflow-hidden">
+                              <table className="w-full text-left border-collapse text-xs">
+                                <thead>
+                                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                                    <th className="py-2 px-3">Insumo da Formulação</th>
+                                    <th className="py-2 px-3 text-right">%</th>
+                                    <th className="py-2 px-3 text-right">Qtd a Baixar</th>
+                                    <th className="py-2 px-3 text-right">Saldo Atual</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {multiDeductions.map(item => {
+                                    const stockObj = insumos.find(i => i.id === item.insumoId);
+                                    return (
+                                      <tr key={item.insumoId}>
+                                        <td className="py-2 px-3 font-medium text-slate-900">
+                                          {item.insumoNome}
+                                          {item.insumoCodigo && (
+                                            <span className="ml-1.5 font-mono text-[10px] text-slate-500">
+                                              {item.insumoCodigo}
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
+                                          {item.percentual.toFixed(1)}%
+                                        </td>
+                                        <td className="py-2 px-3 text-right font-mono font-bold tabular-nums text-indigo-700">
+                                          {item.quantidadeKg.toFixed(2)} kg
+                                        </td>
+                                        <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500">
+                                          {stockObj ? `${stockObj.estoque_atual.toFixed(1)} kg` : "—"}
+                                        </td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                                Insumo a ser Baixado
+                              </label>
+                              <select
+                                value={selectedInsumoId}
+                                onChange={e => setSelectedInsumoId(e.target.value)}
+                                className="w-full text-xs font-semibold px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                              >
+                                {insumos.map(i => (
+                                  <option key={i.id} value={i.id}>
+                                    [{i.codigo}] {i.nome} (Estoque: {i.estoque_atual.toFixed(0)} {i.unidade_medida})
+                                  </option>
+                                ))}
+                              </select>
+                              {selectedInsumo && (
+                                <p className="text-[11px] text-slate-500 mt-1">
+                                  Saldo Atual: <strong>{selectedInsumo.estoque_atual.toFixed(1)} kg</strong> • Custo Médio: R$ {selectedInsumo.custo_unitario_medio.toFixed(2)}/kg
+                                </p>
+                              )}
+                            </div>
+
+                            <div>
+                              <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                                Quantidade a Baixar (Kg)
+                              </label>
+                              <input
+                                type="number"
+                                step="0.1"
+                                value={quantidadeBaixaKg}
+                                onChange={e => setQuantidadeBaixaKg(parseFloat(e.target.value) || 0)}
+                                className="w-full text-xs font-mono font-bold px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                              />
+                              {selectedInsumo && (
+                                <p className="text-[11px] text-indigo-700 font-semibold mt-1">
+                                  Saldo Projetado após Baixa: {(selectedInsumo.estoque_atual - quantidadeBaixaKg).toFixed(1)} kg
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

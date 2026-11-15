@@ -1,5 +1,19 @@
 import React, { useState, FormEvent, useRef, useEffect, useMemo } from "react";
-import { RegistryKind, RegistryData, Machine, SECTORS, Sector } from "../types/forpack";
+import {
+  RegistryKind,
+  RegistryData,
+  Machine,
+  SECTORS,
+  Sector,
+  UserAccessProfile,
+  UserRole,
+} from "../types/forpack";
+import {
+  ROLE_LABELS,
+  SUGGESTED_SECTOR_ACCOUNTS,
+  isDefaultAdminEmail,
+  normalizeEmail,
+} from "../services/accessControl";
 import {
   Users,
   Building2,
@@ -13,8 +27,12 @@ import {
   X,
   ShieldCheck,
   AlertCircle,
-  Cpu,
+  UserCog,
+  Trash2,
+  Sparkles,
 } from "lucide-react";
+
+export type RegistryTab = RegistryKind | "acessos";
 
 export const REGISTRY_LABELS: Record<RegistryKind, string> = {
   operadores: "Operadores",
@@ -60,22 +78,30 @@ export function RegistryPanel({
   values,
   registries,
   machines = [],
+  accessProfiles = [],
+  canManageAccess = false,
+  currentUserEmail = "",
   query,
   onQuery,
   saving,
   onSave,
   onSaveMachine,
+  onSaveAccessProfiles,
 }: {
-  kind: RegistryKind;
-  onKind: (kind: RegistryKind) => void;
+  kind: RegistryTab;
+  onKind: (kind: RegistryTab) => void;
   values: string[];
   registries?: RegistryData;
   machines?: Machine[];
+  accessProfiles?: UserAccessProfile[];
+  canManageAccess?: boolean;
+  currentUserEmail?: string;
   query: string;
   onQuery: (value: string) => void;
   saving: boolean;
   onSave: (kind: RegistryKind, previousValue: string | null, nextValue: string) => Promise<void>;
   onSaveMachine?: (previousId: string | null, machine: { id?: string; name: string; setor: string }) => Promise<void>;
+  onSaveAccessProfiles?: (profiles: UserAccessProfile[]) => Promise<void>;
 }) {
   // Estado para cadastros genéricos (operadores, clientes, produtos, materiais)
   const [newValue, setNewValue] = useState("");
@@ -91,6 +117,18 @@ export function RegistryPanel({
   const [editingMachineId, setEditingMachineId] = useState<string | null>(null);
   const [editMachineName, setEditMachineName] = useState("");
   const [editMachineSetor, setEditMachineSetor] = useState<string>("EXTRUSÃO");
+
+  // Estado para gestão de acessos & setores
+  const [newAccEmail, setNewAccEmail] = useState("");
+  const [newAccName, setNewAccName] = useState("");
+  const [newAccRole, setNewAccRole] = useState<UserRole>("SETOR");
+  const [newAccSetor, setNewAccSetor] = useState<Sector>("EXTRUSÃO");
+
+  const [editingAccEmail, setEditingAccEmail] = useState<string | null>(null);
+  const [editAccName, setEditAccName] = useState("");
+  const [editAccRole, setEditAccRole] = useState<UserRole>("SETOR");
+  const [editAccSetor, setEditAccSetor] = useState<Sector>("EXTRUSÃO");
+  const [editAccActive, setEditAccActive] = useState(true);
 
   const [localError, setLocalError] = useState("");
   const editInputRef = useRef<HTMLInputElement | null>(null);
@@ -133,12 +171,36 @@ export function RegistryPanel({
     });
   }, [machines, query, selectedSectorFilter]);
 
-  const selectKind = (next: RegistryKind) => {
+  const filteredAccessProfiles = useMemo(() => {
+    const q = query.trim().toLocaleLowerCase("pt-BR");
+    return [...accessProfiles]
+      .sort((a, b) => {
+        const order = { ADMIN: 0, PCP: 1, SETOR: 2 };
+        return (order[a.role] ?? 9) - (order[b.role] ?? 9) || a.email.localeCompare(b.email, "pt-BR");
+      })
+      .filter(p => {
+        if (!q) return true;
+        return (
+          p.email.toLowerCase().includes(q) ||
+          (p.name || "").toLocaleLowerCase("pt-BR").includes(q) ||
+          (p.setor || "").toLocaleLowerCase("pt-BR").includes(q) ||
+          ROLE_LABELS[p.role].toLocaleLowerCase("pt-BR").includes(q)
+        );
+      });
+  }, [accessProfiles, query]);
+
+  const missingSuggestedCount = useMemo(() => {
+    const existing = new Set(accessProfiles.map(p => normalizeEmail(p.email)));
+    return SUGGESTED_SECTOR_ACCOUNTS.filter(s => !existing.has(normalizeEmail(s.email))).length;
+  }, [accessProfiles]);
+
+  const selectKind = (next: RegistryTab) => {
     onKind(next);
     onQuery("");
     setNewValue("");
     setEditingValue(null);
     setEditingMachineId(null);
+    setEditingAccEmail(null);
     setLocalError("");
   };
 
@@ -154,6 +216,7 @@ export function RegistryPanel({
     }
 
     setLocalError("");
+    if (kind === "maquinas" || kind === "acessos") return;
     await onSave(kind, null, clean);
     setNewValue("");
   };
@@ -187,6 +250,7 @@ export function RegistryPanel({
     }
 
     setLocalError("");
+    if (kind === "maquinas" || kind === "acessos") return;
     await onSave(kind, editingValue, clean);
     setEditingValue(null);
   };
@@ -270,7 +334,95 @@ export function RegistryPanel({
     }
   };
 
-  const ActiveIcon = KIND_ICONS[kind];
+  // Handlers de Acessos & Setores
+  const handleAddAccess = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!onSaveAccessProfiles || saving) return;
+    const emailClean = normalizeEmail(newAccEmail);
+    if (!emailClean || !emailClean.includes("@")) {
+      setLocalError("Informe um e-mail válido (ex.: extrusao@forpack.local).");
+      return;
+    }
+    if (accessProfiles.some(p => normalizeEmail(p.email) === emailClean)) {
+      setLocalError(`O e-mail "${emailClean}" já está cadastrado na lista de acessos.`);
+      return;
+    }
+
+    const nextItem: UserAccessProfile = {
+      email: emailClean,
+      name: newAccName.trim() || undefined,
+      role: isDefaultAdminEmail(emailClean) ? "ADMIN" : newAccRole,
+      setor: newAccRole === "SETOR" ? newAccSetor : undefined,
+      ativo: true,
+      updatedAt: new Date().toISOString(),
+    };
+
+    setLocalError("");
+    await onSaveAccessProfiles([...accessProfiles, nextItem]);
+    setNewAccEmail("");
+    setNewAccName("");
+  };
+
+  const handleSeedSuggestedAccounts = async () => {
+    if (!onSaveAccessProfiles || saving) return;
+    const existing = new Set(accessProfiles.map(p => normalizeEmail(p.email)));
+    const now = new Date().toISOString();
+    const additions: UserAccessProfile[] = SUGGESTED_SECTOR_ACCOUNTS.filter(
+      s => !existing.has(normalizeEmail(s.email))
+    ).map(s => ({ ...s, updatedAt: now }));
+
+    if (additions.length === 0) return;
+    setLocalError("");
+    await onSaveAccessProfiles([...accessProfiles, ...additions]);
+  };
+
+  const handleStartEditAccess = (profile: UserAccessProfile) => {
+    setEditingAccEmail(profile.email);
+    setEditAccName(profile.name || "");
+    setEditAccRole(profile.role);
+    setEditAccSetor(profile.setor || "EXTRUSÃO");
+    setEditAccActive(profile.ativo !== false);
+    setLocalError("");
+  };
+
+  const handleSaveEditAccess = async (event?: FormEvent) => {
+    if (event) event.preventDefault();
+    if (!onSaveAccessProfiles || !editingAccEmail || saving) return;
+    const targetEmail = normalizeEmail(editingAccEmail);
+    const isProtectedAdmin = isDefaultAdminEmail(targetEmail);
+
+    const updated = accessProfiles.map(p =>
+      normalizeEmail(p.email) === targetEmail
+        ? {
+            ...p,
+            name: editAccName.trim() || undefined,
+            role: isProtectedAdmin ? "ADMIN" : editAccRole,
+            setor: editAccRole === "SETOR" && !isProtectedAdmin ? editAccSetor : undefined,
+            ativo: isProtectedAdmin ? true : editAccActive,
+            updatedAt: new Date().toISOString(),
+          }
+        : p
+    );
+
+    setLocalError("");
+    await onSaveAccessProfiles(updated);
+    setEditingAccEmail(null);
+  };
+
+  const handleDeleteAccess = async (email: string) => {
+    if (!onSaveAccessProfiles || saving) return;
+    const target = normalizeEmail(email);
+    if (isDefaultAdminEmail(target) || target === normalizeEmail(currentUserEmail)) {
+      setLocalError("Não é possível remover o administrador principal ou o usuário atualmente logado.");
+      return;
+    }
+    const updated = accessProfiles.filter(p => normalizeEmail(p.email) !== target);
+    setLocalError("");
+    await onSaveAccessProfiles(updated);
+  };
+
+  const ActiveIcon = kind === "acessos" ? UserCog : KIND_ICONS[kind];
+  const activeTitle = kind === "acessos" ? "Acessos & Setores" : REGISTRY_LABELS[kind];
 
   return (
     <section className="registry-layout">
@@ -311,6 +463,22 @@ export function RegistryPanel({
               </button>
             );
           })}
+
+          {canManageAccess && (
+            <button
+              type="button"
+              className={`registry-nav-btn ${kind === "acessos" ? "active" : ""}`}
+              onClick={() => selectKind("acessos")}
+            >
+              <div className="registry-nav-btn-icon">
+                <UserCog size={16} />
+              </div>
+              <div className="registry-nav-btn-text">
+                <strong>Acessos & Setores</strong>
+              </div>
+              <span className="registry-nav-btn-badge">{accessProfiles.length}</span>
+            </button>
+          )}
         </div>
 
         <div className="registry-note">
@@ -319,7 +487,9 @@ export function RegistryPanel({
             <strong>Alterações seguras</strong>
           </div>
           <p>
-            A exclusão é bloqueada para proteger o histórico de ordens de produção, apontamentos e relatórios. Você pode editar os nomes e setores livremente.
+            {kind === "acessos"
+              ? "Defina o perfil de cada e-mail aqui e crie a senha correspondente no painel Authentication do Supabase."
+              : "A exclusão é bloqueada para proteger o histórico de ordens de produção, apontamentos e relatórios. Você pode editar os nomes e setores livremente."}
           </p>
         </div>
       </aside>
@@ -334,9 +504,11 @@ export function RegistryPanel({
             </div>
             <div>
               <p className="eyebrow">LISTA ATIVA</p>
-              <h2>{REGISTRY_LABELS[kind]}</h2>
+              <h2>{activeTitle}</h2>
               <span className="registry-head-count">
-                {kind === "maquinas"
+                {kind === "acessos"
+                  ? `${accessProfiles.length} perfil(is) configurado(s) · restrição por setor fabril`
+                  : kind === "maquinas"
                   ? `${machines.length} máquina(s) disponível(is) nos formulários de apontamento e PCP`
                   : `${values.length} item(ns) disponível(is) nos formulários`}
               </span>
@@ -350,9 +522,11 @@ export function RegistryPanel({
               value={query}
               onChange={event => onQuery(event.target.value)}
               placeholder={
-                kind === "maquinas"
+                kind === "acessos"
+                  ? "Buscar por e-mail, perfil ou setor..."
+                  : kind === "maquinas"
                   ? "Buscar por nome, setor ou código..."
-                  : `Buscar em ${REGISTRY_LABELS[kind].toLowerCase()}...`
+                  : `Buscar em ${activeTitle.toLowerCase()}...`
               }
             />
             {query && (
@@ -368,8 +542,269 @@ export function RegistryPanel({
           </div>
         </header>
 
-        {/* CADASTRO DE MÁQUINAS */}
-        {kind === "maquinas" ? (
+        {/* GESTÃO DE ACESSOS & SETORES (APENAS ADMIN) */}
+        {kind === "acessos" ? (
+          <>
+            <div className="px-5 py-3 bg-blue-50/70 border-b border-blue-100 flex items-center justify-between gap-3 flex-wrap text-xs text-slate-700">
+              <span>
+                <strong>Como funciona:</strong> crie o usuário e a senha em{" "}
+                <strong>Supabase → Authentication → Users</strong> (com <em>Auto Confirm User</em>) e vincule o e-mail abaixo ao respectivo setor ou perfil.
+              </span>
+              {missingSuggestedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSeedSuggestedAccounts}
+                  disabled={saving}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-blue-200 hover:border-blue-400 text-blue-700 font-bold text-xs shadow-2xs transition cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles size={13} />
+                  <span>Pré-cadastrar 5 setores + PCP</span>
+                </button>
+              )}
+            </div>
+
+            <div className="registry-add-wrap">
+              <form className="registry-add" onSubmit={handleAddAccess}>
+                <div className="flex-1 min-w-[210px] flex flex-col gap-1">
+                  <label htmlFor="acc-new-email" className="registry-add-label">
+                    E-mail de login (Supabase Auth) *
+                  </label>
+                  <input
+                    id="acc-new-email"
+                    type="email"
+                    value={newAccEmail}
+                    onChange={e => {
+                      setNewAccEmail(e.target.value);
+                      if (localError) setLocalError("");
+                    }}
+                    placeholder="Ex: extrusao@forpack.local"
+                    disabled={saving}
+                    className="h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-[13.5px] text-slate-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 transition"
+                  />
+                </div>
+
+                <div className="w-[180px] flex flex-col gap-1">
+                  <label htmlFor="acc-new-name" className="registry-add-label">
+                    Identificação
+                  </label>
+                  <input
+                    id="acc-new-name"
+                    type="text"
+                    value={newAccName}
+                    onChange={e => setNewAccName(e.target.value)}
+                    placeholder="Ex: Setor Extrusão"
+                    disabled={saving}
+                    className="h-10 px-3 bg-white border border-slate-300 rounded-lg text-[13.5px] text-slate-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 transition"
+                  />
+                </div>
+
+                <div className="w-[175px] flex flex-col gap-1">
+                  <label htmlFor="acc-new-role" className="registry-add-label">
+                    Perfil *
+                  </label>
+                  <select
+                    id="acc-new-role"
+                    value={newAccRole}
+                    onChange={e => setNewAccRole(e.target.value as UserRole)}
+                    disabled={saving}
+                    className="h-10 px-3 bg-white border border-slate-300 rounded-lg text-[13.5px] text-slate-900 font-semibold outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 transition cursor-pointer"
+                  >
+                    <option value="SETOR">Terminal de Setor</option>
+                    <option value="PCP">PCP / Planejamento</option>
+                    <option value="ADMIN">Administrador</option>
+                  </select>
+                </div>
+
+                {newAccRole === "SETOR" && (
+                  <div className="w-[165px] flex flex-col gap-1">
+                    <label htmlFor="acc-new-setor" className="registry-add-label">
+                      Setor permitido *
+                    </label>
+                    <select
+                      id="acc-new-setor"
+                      value={newAccSetor}
+                      onChange={e => setNewAccSetor(e.target.value as Sector)}
+                      disabled={saving}
+                      className="h-10 px-3 bg-white border border-slate-300 rounded-lg text-[13.5px] text-slate-900 font-semibold outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 transition cursor-pointer"
+                    >
+                      {SECTORS.map(sec => (
+                        <option key={sec} value={sec}>
+                          {sec}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  className="primary-action registry-add-btn"
+                  disabled={!newAccEmail.trim() || saving}
+                >
+                  <Plus size={15} strokeWidth={2.5} />
+                  <span>{saving ? "Salvando..." : "Vincular acesso"}</span>
+                </button>
+              </form>
+
+              {localError && (
+                <div className="registry-error">
+                  <AlertCircle size={14} />
+                  <span>{localError}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="registry-list">
+              {filteredAccessProfiles.map(profile => {
+                const isEditing = editingAccEmail === profile.email;
+                const protectedAdmin = isDefaultAdminEmail(profile.email);
+                const sectorStyle = profile.setor ? getSectorStyle(profile.setor) : null;
+
+                return (
+                  <div key={profile.email} className={`registry-row ${isEditing ? "editing" : ""}`}>
+                    {isEditing ? (
+                      <form className="w-full flex items-center gap-2.5 flex-wrap" onSubmit={handleSaveEditAccess}>
+                        <span className="text-xs font-mono font-bold text-slate-700 bg-slate-100 px-2.5 py-1.5 rounded border border-slate-200">
+                          {profile.email}
+                        </span>
+                        <input
+                          type="text"
+                          value={editAccName}
+                          onChange={e => setEditAccName(e.target.value)}
+                          placeholder="Identificação"
+                          disabled={saving}
+                          className="h-9 px-3 bg-white border border-blue-400 rounded-md text-[13px] text-slate-900 outline-none w-[170px]"
+                        />
+                        <select
+                          value={protectedAdmin ? "ADMIN" : editAccRole}
+                          onChange={e => setEditAccRole(e.target.value as UserRole)}
+                          disabled={saving || protectedAdmin}
+                          className="h-9 px-2 bg-white border border-blue-400 rounded-md text-[13px] font-bold text-slate-900 outline-none cursor-pointer"
+                        >
+                          <option value="SETOR">Terminal de Setor</option>
+                          <option value="PCP">PCP / Planejamento</option>
+                          <option value="ADMIN">Administrador</option>
+                        </select>
+                        {!protectedAdmin && editAccRole === "SETOR" && (
+                          <select
+                            value={editAccSetor}
+                            onChange={e => setEditAccSetor(e.target.value as Sector)}
+                            disabled={saving}
+                            className="h-9 px-2 bg-white border border-blue-400 rounded-md text-[13px] font-bold text-slate-900 outline-none cursor-pointer"
+                          >
+                            {SECTORS.map(sec => (
+                              <option key={sec} value={sec}>
+                                {sec}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                        {!protectedAdmin && (
+                          <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 px-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={editAccActive}
+                              onChange={e => setEditAccActive(e.target.checked)}
+                            />
+                            <span>Ativo</span>
+                          </label>
+                        )}
+                        <div className="flex items-center gap-1.5 ml-auto">
+                          <button type="submit" className="save-inline" disabled={saving}>
+                            <Check size={14} strokeWidth={2.5} />
+                            <span>Salvar</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="cancel-inline"
+                            onClick={() => setEditingAccEmail(null)}
+                            disabled={saving}
+                          >
+                            <X size={14} strokeWidth={2.5} />
+                            <span>Cancelar</span>
+                          </button>
+                        </div>
+                      </form>
+                    ) : (
+                      <>
+                        <div className="registry-item-info flex-wrap">
+                          <strong className="registry-item-name text-[14px] text-slate-900 font-bold">
+                            {profile.name || profile.email}
+                          </strong>
+                          <span className="text-xs font-mono text-slate-500">
+                            {profile.email}
+                          </span>
+                          <span className="text-xs text-slate-400">·</span>
+                          <span
+                            className="text-xs font-bold px-2 py-0.5 rounded border"
+                            style={
+                              profile.role === "SETOR" && sectorStyle
+                                ? {
+                                    backgroundColor: sectorStyle.bg,
+                                    color: sectorStyle.text,
+                                    borderColor: sectorStyle.border,
+                                  }
+                                : profile.role === "ADMIN"
+                                ? { backgroundColor: "#eff6ff", color: "#1d4ed8", borderColor: "#bfdbfe" }
+                                : { backgroundColor: "#f8fafc", color: "#334155", borderColor: "#cbd5e1" }
+                            }
+                          >
+                            {profile.role === "SETOR" && profile.setor
+                              ? `SETOR · ${profile.setor}`
+                              : ROLE_LABELS[profile.role]}
+                          </span>
+                          {profile.ativo === false && (
+                            <span className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">
+                              Bloqueado
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 ml-auto">
+                          <button
+                            type="button"
+                            className="edit-inline"
+                            onClick={() => handleStartEditAccess(profile)}
+                            title={`Editar acesso de ${profile.email}`}
+                          >
+                            <Pencil size={13} strokeWidth={2.2} />
+                            <span>Editar</span>
+                          </button>
+                          {!protectedAdmin && normalizeEmail(profile.email) !== normalizeEmail(currentUserEmail) && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteAccess(profile.email)}
+                              disabled={saving}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold transition cursor-pointer"
+                              title="Remover vínculo"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+
+              {!filteredAccessProfiles.length && (
+                <div className="registry-empty">
+                  <UserCog size={32} className="registry-empty-icon text-slate-400" />
+                  <strong>Nenhum perfil de acesso vinculado ainda</strong>
+                  <p>
+                    Você pode clicar em <strong>Pré-cadastrar 5 setores + PCP</strong> acima ou adicionar cada e-mail manualmente. Administradores padrão ({`ernadesilva02@gmail.com`}) já possuem acesso garantido.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            <footer className="panel-foot">
+              <span>{filteredAccessProfiles.length} acesso(s) exibido(s)</span>
+              <span>Admins: acesso total · PCP: operação sem custos · Setor: terminal restrito</span>
+            </footer>
+          </>
+        ) : kind === "maquinas" ? (
           <>
             {/* Filtros rápidos por setor */}
             <div className="flex items-center gap-1.5 px-5 py-2.5 border-b border-slate-100 bg-slate-50/70 overflow-x-auto">

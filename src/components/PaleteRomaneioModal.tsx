@@ -53,7 +53,6 @@ import {
 import {
   saveBobinaWIP,
   deleteBobinaWIP,
-  syncPaletesExtrusaoToWip,
   loadBobinasWIP,
   consumirBobinaWip,
 } from "../services/supabaseApi";
@@ -64,6 +63,7 @@ import {
   inferEtiquetaZebraData,
   EtiquetaBobinaItem,
 } from "./EtiquetaBobinaZebra";
+import { getEffectiveOrderDimensions } from "../services/opTechnicalSheetService";
 
 // Metadados visuais por setor fabril
 const SECTOR_CONFIG: Record<
@@ -487,10 +487,10 @@ export function PaleteRomaneioModal({
   const [perdaDefeitoKg, setPerdaDefeitoKg] = useState<string>("");
 
   const loadMotherBobinas = async () => {
-    if (!isOpen) return;
+    if (!isOpen || isExtrusao) return;
     setWipLoading(true);
     try {
-      const list = await loadBobinasWIP();
+      const list = await loadBobinasWIP({ status: "DISPONIVEL" });
       setWipBobinas(list);
     } catch (e) {
       console.warn("Aviso ao carregar bobinas mãe WIP:", e);
@@ -500,10 +500,10 @@ export function PaleteRomaneioModal({
   };
 
   useEffect(() => {
-    if (isOpen) {
+    if (isOpen && !isExtrusao) {
       loadMotherBobinas();
     }
-  }, [isOpen, selectedOrder?.id]);
+  }, [isOpen, isExtrusao]);
 
   // Bobinas WIP filtradas por escopo e busca
   const { opBobinas, setorBobinas, allActiveBobinas, availableMotherBobinas } = useMemo(() => {
@@ -1033,8 +1033,9 @@ export function PaleteRomaneioModal({
         const palId = numeroPalete.trim() || paleteId;
         const codBobinaCompleto = `${palId}-${codBobina}`;
 
-        let parsedLarg: number | null = selectedOrder?.largura ? Number(selectedOrder.largura) : null;
-        let parsedEsp: number | null = selectedOrder?.espessura ? Number(selectedOrder.espessura) : null;
+        const dims = getEffectiveOrderDimensions(selectedOrder);
+        let parsedLarg: number | null = dims.larguraMm ?? ((selectedOrder as any)?.largura ? Number((selectedOrder as any).largura) : null);
+        let parsedEsp: number | null = dims.espessuraMicras ?? ((selectedOrder as any)?.espessura ? Number((selectedOrder as any).espessura) : null);
         if (medidasBobina) {
           const parts = medidasBobina.split(/[xX*]/);
           if (parts.length >= 2) {
@@ -1285,10 +1286,47 @@ export function PaleteRomaneioModal({
       }
 
       if (isExtrusao) {
-        try {
-          await syncPaletesExtrusaoToWip();
-        } catch (syncErr) {
-          console.warn("Aviso na sincronização ao fechar palete de Extrusão:", syncErr);
+        const unsyncedItems = paleteFechado.itens.filter((it) => !it.wipId);
+        if (unsyncedItems.length > 0) {
+          const opId = selectedOrder.id || selectedOrder.numeroOp || selectedOrder.numeroPedido || "OP-EXT";
+          const palIdStr = paleteFechado.numeroPalete || paleteFechado.id;
+          const dims = getEffectiveOrderDimensions(selectedOrder);
+          let parsedLarg: number | null = dims.larguraMm ?? null;
+          let parsedEsp: number | null = dims.espessuraMicras ?? null;
+          if (paleteFechado.medidas) {
+            const parts = paleteFechado.medidas.split(/[xX*]/);
+            if (parts.length >= 2) {
+              const l = parseFloat(parts[0].replace(",", "."));
+              const e = parseFloat(parts[1].replace(",", "."));
+              if (!isNaN(l) && l > 0) parsedLarg = l;
+              if (!isNaN(e) && e > 0) parsedEsp = e < 1 ? Math.round(e * 1000) : e;
+            }
+          }
+          for (const item of unsyncedItems) {
+            try {
+              const codBobina = item.codigoBobina || `BOB-${item.posicao.toString().padStart(2, "0")}`;
+              await saveBobinaWIP(
+                {
+                  op_id: opId,
+                  numero_bobina: `${palIdStr}-${codBobina}`,
+                  setor_origem: "EXTRUSÃO",
+                  setor_destino: paleteFechado.setorDestino || "IMPRESSÃO",
+                  peso_liquido_kg: item.pesoLiquido || item.pesoBruto,
+                  largura_mm: parsedLarg,
+                  espessura_micras: parsedEsp,
+                  status: "DISPONIVEL",
+                  data_fabricacao: paleteFechado.data,
+                  operador: paleteFechado.operador || "Operador Extrusão",
+                },
+                {
+                  cliente: paleteFechado.cliente,
+                  descricaoItem: paleteFechado.descricaoItem,
+                }
+              );
+            } catch (syncErr) {
+              console.warn("Aviso ao sincronizar bobina individual ao fechar lote:", syncErr);
+            }
+          }
         }
       }
 

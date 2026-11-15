@@ -1,0 +1,1149 @@
+// versão 2026-11-13 (Claude)
+// Base: supabaseApi.ts do repositório painel_producao_base_limpa (versão do AI Studio)
+// + acesso único ao banco, erros visíveis, gravações seguras e leitura paginada.
+// Todas as funções do arquivo anterior foram mantidas, com os mesmos nomes e parâmetros.
+
+import {
+  StorageRow,
+  Order,
+  Production,
+  Machine,
+  RegistryKind,
+  Insumo,
+  CustoSetorConfig,
+  FichaTecnica,
+  BobinaSemiAcabada,
+  StatusBobina,
+  MovimentacaoEstoque,
+  PaleteRomaneio,
+} from "../types/forpack";
+
+// ============================================================================
+// CONEXÃO
+// ============================================================================
+// Se existirem VITE_SUPABASE_URL e VITE_SUPABASE_KEY (Vercel ou arquivo .env),
+// elas têm prioridade. Sem elas, usa o banco padrão abaixo (produção) e avisa no console.
+
+const ENV =
+  ((import.meta as unknown) as { env?: Record<string, string | undefined> }).env ?? {};
+
+const DEFAULT_SUPABASE_URL = "https://gbgmvqbxozzcloynwdbo.supabase.co";
+const DEFAULT_SUPABASE_KEY = "sb_publishable_5W3m26faz-Jhr8j42B5_Lg_t4EV6rSy";
+
+export const SUPABASE_URL = ENV.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL;
+export const SUPABASE_KEY = ENV.VITE_SUPABASE_KEY || DEFAULT_SUPABASE_KEY;
+
+const USANDO_BANCO_PADRAO = !ENV.VITE_SUPABASE_URL || !ENV.VITE_SUPABASE_KEY;
+
+if (USANDO_BANCO_PADRAO) {
+  console.warn(
+    "[supabaseApi] VITE_SUPABASE_URL/VITE_SUPABASE_KEY não definidas: usando o banco padrão (PRODUÇÃO). Testes de gravação alteram dados reais."
+  );
+}
+
+/** true quando o app está falando com o banco padrão (produção) por falta das variáveis. */
+export function isUsingDefaultDatabase(): boolean {
+  return USANDO_BANCO_PADRAO;
+}
+
+const REST = `${SUPABASE_URL}/rest/v1/`;
+const TIMEOUT_MS = 30000;
+
+// Preparação para o login: quando existir uma sessão, o app chama
+// setAccessTokenProvider(() => token) e todas as chamadas passam a usar o token
+// do usuário no lugar da chave pública. Hoje não muda nada.
+let accessTokenProvider: (() => string | null) | null = null;
+
+export function setAccessTokenProvider(fn: (() => string | null) | null): void {
+  accessTokenProvider = fn;
+}
+
+// ============================================================================
+// ERROS E AVISOS
+// ============================================================================
+
+export class ApiError extends Error {
+  status: number;
+  detalhe?: string;
+  constructor(message: string, status = 0, detalhe?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detalhe = detalhe;
+  }
+}
+
+export class ConflictError extends Error {
+  constructor(message = "Este registro foi alterado por outra pessoa. Atualize a tela e tente de novo.") {
+    super(message);
+    this.name = "ConflictError";
+  }
+}
+
+export interface ApiErrorInfo {
+  contexto: string;
+  mensagem: string;
+  status?: number;
+  quando: string;
+}
+
+const errorListeners = new Set<(info: ApiErrorInfo) => void>();
+
+/** A tela se inscreve aqui para exibir um aviso quando uma leitura falhar. */
+export function onApiError(cb: (info: ApiErrorInfo) => void): () => void {
+  errorListeners.add(cb);
+  return () => {
+    errorListeners.delete(cb);
+  };
+}
+
+function reportApiError(contexto: string, err: unknown): void {
+  const mensagem = err instanceof Error ? err.message : String(err);
+  const status = err instanceof ApiError ? err.status : undefined;
+  console.error(`[supabaseApi] ${contexto}:`, err);
+  const info: ApiErrorInfo = { contexto, mensagem, status, quando: new Date().toISOString() };
+  errorListeners.forEach((cb) => {
+    try {
+      cb(info);
+    } catch {
+      /* um ouvinte com erro não pode derrubar os outros */
+    }
+  });
+}
+
+// Indica se os dados exibidos são os "padrão" do código (não vieram do banco).
+const dataSourceFlags = { custosSetorPadrao: false, fichasTecnicasPadrao: false };
+
+export function getDataSourceFlags(): { custosSetorPadrao: boolean; fichasTecnicasPadrao: boolean } {
+  return { ...dataSourceFlags };
+}
+
+// ============================================================================
+// CONFLITO DE EDIÇÃO
+// ============================================================================
+// "overwrite" = comportamento de antes (se alguém alterou antes, grava por cima,
+//               mas avisa pelo campo `conflict` do retorno).
+// "strict"    = não grava por cima: lança ConflictError. Só ligar depois que as
+//               telas atualizarem o updatedAt após cada salvamento.
+
+export type ConflictMode = "overwrite" | "strict";
+let conflictMode: ConflictMode = "overwrite";
+
+export function setConflictMode(mode: ConflictMode): void {
+  conflictMode = mode;
+}
+
+export interface WriteResult {
+  updatedAt: string;
+  conflict: boolean;
+}
+
+// ============================================================================
+// NÚCLEO: UMA ÚNICA FORMA DE FALAR COM O BANCO
+// ============================================================================
+
+interface RestOptions {
+  method?: string;
+  body?: unknown;
+  prefer?: string;
+  headers?: Record<string, string>;
+}
+
+function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  const token = accessTokenProvider?.() || SUPABASE_KEY;
+  return { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, ...extra };
+}
+
+async function rest(path: string, opts: RestOptions = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    return await fetch(REST + path, {
+      method: opts.method ?? "GET",
+      headers: authHeaders({
+        ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(opts.prefer ? { Prefer: opts.prefer } : {}),
+        ...(opts.headers ?? {}),
+      }),
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const aborted = err instanceof DOMException && err.name === "AbortError";
+    throw new ApiError(
+      aborted ? "O servidor demorou demais para responder." : "Sem conexão com o servidor.",
+      0
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function failure(res: Response, message: string): Promise<ApiError> {
+  let detalhe = "";
+  try {
+    detalhe = (await res.text()).slice(0, 300);
+  } catch {
+    /* sem detalhe */
+  }
+  return new ApiError(message, res.status, detalhe);
+}
+
+async function rows<T>(res: Response): Promise<T[]> {
+  const data = await res.json();
+  return Array.isArray(data) ? (data as T[]) : [];
+}
+
+/**
+ * Lê todas as páginas de uma consulta (blocos de 1000). O Supabase corta respostas
+ * grandes silenciosamente; sem isso, listas acima de 1000 itens ficam incompletas.
+ * A consulta precisa ter uma ordenação estável.
+ */
+async function fetchAllPages<T>(path: string, failMessage: string): Promise<T[]> {
+  const pageSize = 1000;
+  const out: T[] = [];
+
+  for (let page = 0; page < 200; page++) {
+    const from = page * pageSize;
+    const res = await rest(path, {
+      headers: { Range: `${from}-${from + pageSize - 1}`, "Range-Unit": "items" },
+    });
+
+    if (res.status === 416) break; // passou do fim
+    if (!res.ok) throw await failure(res, failMessage);
+
+    const batch = await rows<T>(res);
+    out.push(...batch);
+    if (batch.length < pageSize) break;
+  }
+
+  return out;
+}
+
+// ============================================================================
+// app_storage (tabela chave/valor: pedidos, produção, cadastros, paletes etc.)
+// ============================================================================
+
+const STORAGE = "app_storage";
+const STORAGE_COLS = "key,value,updated_at";
+const keyEq = (key: string) => `key=eq.${encodeURIComponent(key)}`;
+
+interface RawRow {
+  key: string;
+  value: string;
+  updated_at?: string;
+}
+
+async function readStorageRow(key: string): Promise<RawRow | null> {
+  const res = await rest(`${STORAGE}?${keyEq(key)}&select=${STORAGE_COLS}`);
+  if (!res.ok) throw await failure(res, "Não foi possível ler o registro.");
+  const found = await rows<RawRow>(res);
+  return found[0] ?? null;
+}
+
+/** Lê e converte o JSON guardado numa chave. Retorna null se a chave não existe. */
+export async function readStorageJson<T>(key: string): Promise<T | null> {
+  const row = await readStorageRow(key);
+  if (!row || !row.value) return null;
+  try {
+    return JSON.parse(row.value) as T;
+  } catch {
+    throw new ApiError("O dado salvo está corrompido.", 0, key);
+  }
+}
+
+/**
+ * Grava um valor numa chave de app_storage.
+ *  1) se veio `expectedUpdatedAt`, tenta gravar só se ninguém mexeu desde então;
+ *  2) senão (ou se falhou) altera pela chave;
+ *  3) se a chave ainda não existe, cria.
+ * Antes, o passo 2 podia "dar certo" sem gravar nada quando a chave não existia.
+ */
+async function writeStorage(
+  key: string,
+  payload: unknown,
+  expectedUpdatedAt: string | undefined,
+  failMessage: string
+): Promise<WriteResult> {
+  const now = new Date().toISOString();
+  const body = { value: JSON.stringify(payload), updated_at: now };
+
+  async function patch(extraFilter = ""): Promise<RawRow[]> {
+    const res = await rest(`${STORAGE}?${keyEq(key)}${extraFilter}&select=${STORAGE_COLS}`, {
+      method: "PATCH",
+      body,
+      prefer: "return=representation",
+    });
+    if (!res.ok) throw await failure(res, failMessage);
+    return rows<RawRow>(res);
+  }
+
+  if (expectedUpdatedAt) {
+    const guarded = await patch(`&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`);
+    if (guarded.length > 0) {
+      return { updatedAt: guarded[0].updated_at ?? now, conflict: false };
+    }
+    if (conflictMode === "strict") {
+      const current = await readStorageRow(key);
+      if (current) throw new ConflictError();
+    }
+  }
+
+  const direct = await patch();
+  if (direct.length > 0) {
+    const conflict = Boolean(expectedUpdatedAt);
+    if (conflict) {
+      console.warn(`[supabaseApi] "${key}" tinha sido alterado por outra pessoa; a versão atual foi gravada por cima.`);
+    }
+    return { updatedAt: direct[0].updated_at ?? now, conflict };
+  }
+
+  // A chave ainda não existe: cria.
+  const res = await rest(`${STORAGE}?on_conflict=key&select=${STORAGE_COLS}`, {
+    method: "POST",
+    body: { key, ...body },
+    prefer: "resolution=merge-duplicates,return=representation",
+  });
+  if (!res.ok) throw await failure(res, failMessage);
+  const created = await rows<RawRow>(res);
+  return { updatedAt: created[0]?.updated_at ?? now, conflict: false };
+}
+
+async function insertStorage(key: string, payload: unknown, failMessage: string): Promise<void> {
+  const res = await rest(`${STORAGE}?select=${STORAGE_COLS}`, {
+    method: "POST",
+    body: { key, value: JSON.stringify(payload), updated_at: new Date().toISOString() },
+    prefer: "return=representation",
+  });
+  if (!res.ok) throw await failure(res, failMessage);
+}
+
+async function deleteStorage(key: string, failMessage: string): Promise<void> {
+  const res = await rest(`${STORAGE}?${keyEq(key)}`, { method: "DELETE" });
+  if (!res.ok) throw await failure(res, failMessage);
+}
+
+// ============================================================================
+// CARREGAMENTO
+// ============================================================================
+
+export interface LoadRowsOptions {
+  /** Só chaves que começam com isto (ex.: "pedido:" ou "record:2026-10-"). */
+  prefix?: string;
+  /**
+   * Traz tudo, exceto lançamentos de produção ("record:") anteriores a esta data
+   * (formato AAAA-MM-DD). Serve para não baixar o histórico inteiro a cada abertura.
+   */
+  excludeRecordsBefore?: string;
+}
+
+/**
+ * Carrega registros de app_storage com paginação automática (blocos de 1000).
+ * Sem opções, o comportamento é idêntico ao anterior (carrega tudo).
+ */
+export async function loadRows(options: LoadRowsOptions = {}): Promise<StorageRow[]> {
+  let filters = "";
+  if (options.prefix) {
+    filters += `&key=like.${encodeURIComponent(options.prefix)}*`;
+  }
+  if (options.excludeRecordsBefore) {
+    filters += `&or=(key.not.like.record:*,key.gte.record:${options.excludeRecordsBefore})`;
+  }
+  return fetchAllPages<StorageRow>(
+    `${STORAGE}?select=${STORAGE_COLS}&order=key.asc${filters}`,
+    "Não foi possível carregar os dados do painel do Supabase."
+  );
+}
+
+/** Tudo, exceto lançamentos de produção com mais de `meses` meses. */
+export async function loadRowsRecentes(meses = 3): Promise<StorageRow[]> {
+  const now = new Date();
+  const corte = new Date(now.getFullYear(), now.getMonth() - meses, 1);
+  const iso = `${corte.getFullYear()}-${String(corte.getMonth() + 1).padStart(2, "0")}-01`;
+  return loadRows({ excludeRecordsBefore: iso });
+}
+
+/** Lançamentos de produção de um mês específico (formato "AAAA-MM"). */
+export async function loadRecordsDoMes(mes: string): Promise<StorageRow[]> {
+  return loadRows({ prefix: `record:${mes}-` });
+}
+
+// ============================================================================
+// PEDIDOS, PRODUÇÃO E CADASTROS
+// ============================================================================
+
+export async function saveOrder(order: Order, updatedAt?: string): Promise<WriteResult> {
+  return writeStorage(`pedido:${order.id}`, order, updatedAt, "Não foi possível salvar a programação.");
+}
+
+export async function createOrder(input: Omit<Order, "id">): Promise<Order> {
+  const id = `PED-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  const order: Order = {
+    ...input,
+    id,
+    numeroOp: input.numeroOp?.trim() || "",
+    numeroPedido: input.numeroPedido?.trim() || "",
+    statusProducao: "AGUARDANDO PROGRAMAÇÃO",
+    maquinaId: "",
+    prioridade: 0,
+  };
+
+  const res = await rest(`${STORAGE}?select=${STORAGE_COLS}`, {
+    method: "POST",
+    body: { key: `pedido:${id}`, value: JSON.stringify(order), updated_at: new Date().toISOString() },
+    prefer: "return=representation",
+  });
+  if (!res.ok) {
+    throw await failure(
+      res,
+      res.status === 409
+        ? "Já existe um pedido com este identificador. Tente novamente."
+        : "Não foi possível cadastrar o pedido."
+    );
+  }
+  return order;
+}
+
+export async function saveProduction(order: Order, machine: Machine, input: Production): Promise<string> {
+  const id =
+    input.id ||
+    (typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+
+  const record = {
+    id,
+    idPedido: order.id,
+    maquinaId: machine.id,
+    dataPedido: order.data,
+    dataProducao: input.dataProducao,
+    turno: input.turno,
+    operador: input.operador,
+    qtdProduzido: input.qtdProduzido,
+    aparas: input.aparas || "",
+    picote: input.picote || "",
+    cliente: order.cliente,
+    descricaoItem: input.descricaoItem || order.descricaoItem,
+    quantidadePedido: order.quantidade,
+    material: order.material || "",
+  };
+
+  await insertStorage(`record:${input.dataProducao}:${id}`, record, "Não foi possível registrar a produção.");
+  return id;
+}
+
+export async function deleteProduction(record: Production): Promise<void> {
+  const key = record._key || `record:${record.dataProducao}:${record.id}`;
+  await deleteStorage(key, "Não foi possível excluir o apontamento de produção.");
+}
+
+export async function updateProduction(record: Production): Promise<WriteResult> {
+  if (!record._key) throw new Error("Não foi possível identificar este apontamento.");
+  const { _key, _updatedAt, ...stored } = record;
+  return writeStorage(_key, stored, _updatedAt, "Não foi possível atualizar o apontamento.");
+}
+
+export async function saveRegistry(kind: RegistryKind, values: string[], updatedAt?: string): Promise<WriteResult> {
+  return writeStorage(`config:${kind}`, values, updatedAt, "Não foi possível salvar o cadastro.");
+}
+
+// ============================================================================
+// MÁQUINAS
+// ============================================================================
+
+/**
+ * Salva ou atualiza uma máquina em config:maquinas (app_storage)
+ * e sincroniza com a tabela relacional public.maquinas no Supabase.
+ */
+export async function saveMachine(
+  previousId: string | null,
+  machineData: { id?: string; name: string; setor: string },
+  currentMachines: Machine[],
+  updatedAt?: string
+): Promise<Machine[]> {
+  const cleanName = machineData.name.trim();
+  const cleanSetor = (machineData.setor || "EXTRUSÃO").trim().toUpperCase();
+  if (!cleanName) throw new Error("O nome da máquina é obrigatório.");
+
+  let targetId = previousId;
+  let updatedList: Machine[];
+
+  if (previousId) {
+    // Atualização de máquina existente (preserva o id histórico para OPs e relatórios)
+    updatedList = currentMachines.map((m) =>
+      m.id === previousId ? { ...m, name: cleanName, setor: cleanSetor } : m
+    );
+  } else {
+    // Nova máquina
+    const customId = machineData.id?.trim().toUpperCase();
+    let candidateId = customId || cleanName.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 10);
+    if (!candidateId) candidateId = `MQ_${Date.now().toString(36).toUpperCase()}`;
+
+    // Garante ID único
+    let finalId = candidateId;
+    let counter = 1;
+    while (currentMachines.some((m) => m.id === finalId)) {
+      finalId = `${candidateId}_${counter++}`;
+    }
+    targetId = finalId;
+
+    const newMachine: Machine = { id: finalId, name: cleanName, setor: cleanSetor };
+    updatedList = [...currentMachines, newMachine];
+  }
+
+  // Ordena alfabeticamente por setor e nome
+  updatedList.sort((a, b) => a.setor.localeCompare(b.setor, "pt-BR") || a.name.localeCompare(b.name, "pt-BR"));
+
+  await writeStorage("config:maquinas", updatedList, updatedAt, "Não foi possível salvar o cadastro da máquina.");
+
+  void syncMachineRelationalTable(targetId, cleanName, cleanSetor);
+  return updatedList;
+}
+
+async function syncMachineRelationalTable(id: string | null, name: string, setor: string): Promise<void> {
+  if (!id) return;
+  try {
+    await rest("maquinas", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates",
+      body: { id, nome: name, setor, ativa: true, updated_at: new Date().toISOString() },
+    });
+  } catch {
+    // Falha silenciosa: app_storage é a fonte de verdade operacional
+  }
+}
+
+// ============================================================================
+// GESTÃO DE INSUMOS (MATÉRIAS-PRIMAS E SUPRIMENTOS)
+// ============================================================================
+
+/**
+ * Antes, se a tabela falhasse ou estivesse vazia, o sistema mostrava uma lista
+ * de exemplo (com estoques inventados). Agora devolve lista vazia e avisa o erro.
+ */
+export async function loadInsumos(): Promise<Insumo[]> {
+  try {
+    const res = await rest("insumos?select=*&order=categoria.asc,nome.asc");
+    if (!res.ok) throw await failure(res, "Não foi possível carregar os insumos.");
+    return await rows<Insumo>(res);
+  } catch (err) {
+    reportApiError("loadInsumos", err);
+    return [];
+  }
+}
+
+export async function saveInsumo(insumo: Partial<Insumo>): Promise<Insumo> {
+  const isNew = !insumo.id;
+  const path = isNew
+    ? "insumos?select=*"
+    : `insumos?id=eq.${encodeURIComponent(insumo.id!)}&select=*`;
+
+  const res = await rest(path, {
+    method: isNew ? "POST" : "PATCH",
+    body: { ...insumo, updated_at: new Date().toISOString() },
+    prefer: "return=representation",
+  });
+  if (!res.ok) throw await failure(res, "Não foi possível salvar o insumo no banco de dados.");
+
+  const result = await rows<Insumo>(res);
+  if (!result[0]) throw new ApiError("O insumo não foi encontrado para atualização.", 404);
+  return result[0];
+}
+
+export async function deleteInsumo(id: string): Promise<void> {
+  const res = await rest(`insumos?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw await failure(res, "Não foi possível excluir o insumo.");
+}
+
+// ============================================================================
+// CUSTOS POR SETOR
+// ============================================================================
+// ATENÇÃO: estes valores são apenas um PADRÃO do código. Se a tabela
+// custos_setor_config estiver vazia ou der erro, o sistema usa estes números.
+// Use getDataSourceFlags().custosSetorPadrao para avisar isso na tela.
+
+export const DEFAULT_CUSTOS_SETORES: CustoSetorConfig[] = [
+  { setor: "EXTRUSÃO", custo_hora_maquina: 120.0, custo_hora_homem: 35.0, perda_padrao_tolerada_pct: 3.5 },
+  { setor: "IMPRESSÃO", custo_hora_maquina: 150.0, custo_hora_homem: 40.0, perda_padrao_tolerada_pct: 4.0 },
+  { setor: "LAMINAÇÃO", custo_hora_maquina: 110.0, custo_hora_homem: 35.0, perda_padrao_tolerada_pct: 2.5 },
+  { setor: "REBOBINADEIRA", custo_hora_maquina: 70.0, custo_hora_homem: 30.0, perda_padrao_tolerada_pct: 1.5 },
+  { setor: "CORTE", custo_hora_maquina: 65.0, custo_hora_homem: 30.0, perda_padrao_tolerada_pct: 2.0 },
+];
+
+export async function loadCustosSetor(): Promise<CustoSetorConfig[]> {
+  try {
+    const res = await rest("custos_setor_config?select=*&order=setor.asc");
+    if (!res.ok) throw await failure(res, "Não foi possível carregar os custos por setor.");
+    const data = await rows<CustoSetorConfig>(res);
+    if (data.length === 0) {
+      dataSourceFlags.custosSetorPadrao = true;
+      return DEFAULT_CUSTOS_SETORES;
+    }
+    dataSourceFlags.custosSetorPadrao = false;
+    return data;
+  } catch (err) {
+    reportApiError("loadCustosSetor", err);
+    dataSourceFlags.custosSetorPadrao = true;
+    return DEFAULT_CUSTOS_SETORES;
+  }
+}
+
+export async function saveCustoSetor(item: CustoSetorConfig): Promise<void> {
+  const res = await rest("custos_setor_config?select=*", {
+    method: "POST",
+    body: {
+      setor: item.setor,
+      custo_hora_maquina: Number(item.custo_hora_maquina) || 0,
+      custo_hora_homem: Number(item.custo_hora_homem) || 0,
+      perda_padrao_tolerada_pct: Number(item.perda_padrao_tolerada_pct) || 0,
+      updated_at: new Date().toISOString(),
+    },
+    prefer: "resolution=merge-duplicates,return=representation",
+  });
+  if (!res.ok) throw await failure(res, "Não foi possível atualizar o custo do setor.");
+}
+
+// ============================================================================
+// FICHAS TÉCNICAS E ESTRUTURA DE PRODUTOS
+// ============================================================================
+
+export const DEFAULT_FICHAS_TECNICAS: FichaTecnica[] = [
+  {
+    id: "ft-saco-liso",
+    categoriaProduto: "SACO_LISO",
+    nomePadrao: "Saco PEBD Liso Standard",
+    setoresProcesso: ["EXTRUSÃO", "CORTE"],
+    composicao: [
+      { insumo_nome: "Resina PEBD", proporcao_percentual: 97, custo_estimado_kg: 7.85 },
+      { insumo_nome: "Masterbatch Branco", proporcao_percentual: 3, custo_estimado_kg: 14.5 },
+    ],
+    perdaEstimadaPct: 3.0,
+    velocidadeMediaKgHora: 45,
+    observacoes: "Processo direto de extrusão tubular seguido de corte mecânico/eletrônico.",
+  },
+  {
+    id: "ft-saco-impresso",
+    categoriaProduto: "SACO_IMPRESSO",
+    nomePadrao: "Saco PEBD Impresso Flexo",
+    setoresProcesso: ["EXTRUSÃO", "IMPRESSÃO", "CORTE"],
+    composicao: [
+      { insumo_nome: "Resina PEBD", proporcao_percentual: 95, custo_estimado_kg: 7.85 },
+      { insumo_nome: "Masterbatch Branco", proporcao_percentual: 3, custo_estimado_kg: 14.5 },
+      { insumo_nome: "Tintas & Solventes", proporcao_percentual: 2, custo_estimado_kg: 24.0 },
+    ],
+    perdaEstimadaPct: 5.5,
+    velocidadeMediaKgHora: 38,
+    observacoes: "Requer passagem por impressora flexográfica central/tambor e secagem controlada.",
+  },
+  {
+    id: "ft-saco-laminado",
+    categoriaProduto: "SACO_LAMINADO",
+    nomePadrao: "Saco Laminado Barreira",
+    setoresProcesso: ["EXTRUSÃO", "IMPRESSÃO", "LAMINAÇÃO", "CORTE"],
+    composicao: [
+      { insumo_nome: "Filme Extrusado PE", proporcao_percentual: 52, custo_estimado_kg: 7.95 },
+      { insumo_nome: "Filme BOPP/Poliéster", proporcao_percentual: 42, custo_estimado_kg: 16.5 },
+      { insumo_nome: "Adesivo Laminação", proporcao_percentual: 4, custo_estimado_kg: 22.0 },
+      { insumo_nome: "Tintas Flexo", proporcao_percentual: 2, custo_estimado_kg: 28.5 },
+    ],
+    perdaEstimadaPct: 7.5,
+    velocidadeMediaKgHora: 32,
+    observacoes: "Estrutura duplex com cura de adesivo e controle rígido de tensão no corte.",
+  },
+  {
+    id: "ft-filme-liso",
+    categoriaProduto: "FILME_LISO",
+    nomePadrao: "Bobina Técnica Filme Liso",
+    setoresProcesso: ["EXTRUSÃO", "REBOBINADEIRA"],
+    composicao: [
+      { insumo_nome: "Resina PEBD / PELBD", proporcao_percentual: 98, custo_estimado_kg: 8.0 },
+      { insumo_nome: "Aditivos Deslizantes", proporcao_percentual: 2, custo_estimado_kg: 18.0 },
+    ],
+    perdaEstimadaPct: 2.2,
+    velocidadeMediaKgHora: 60,
+    observacoes: "Alta produtividade com enrolamento e refilamento em rebobinadeira de precisão.",
+  },
+  {
+    id: "ft-filme-impresso",
+    categoriaProduto: "FILME_IMPRESSO",
+    nomePadrao: "Bobina Filme Impresso para Envasadora Automática",
+    setoresProcesso: ["EXTRUSÃO", "IMPRESSÃO", "REBOBINADEIRA"],
+    composicao: [
+      { insumo_nome: "Resina PEBD", proporcao_percentual: 97, custo_estimado_kg: 7.85 },
+      { insumo_nome: "Tintas Flexo", proporcao_percentual: 3, custo_estimado_kg: 28.5 },
+    ],
+    perdaEstimadaPct: 4.2,
+    velocidadeMediaKgHora: 50,
+    observacoes: "Bobinas com fotocélula rigorosamente alinhada e coeficiente de atrito controlado.",
+  },
+];
+
+const FICHAS_KEY = "config:fichas_tecnicas";
+
+export async function loadFichasTecnicas(): Promise<FichaTecnica[]> {
+  try {
+    const saved = await readStorageJson<FichaTecnica[]>(FICHAS_KEY);
+    if (saved && saved.length > 0) {
+      dataSourceFlags.fichasTecnicasPadrao = false;
+      return saved;
+    }
+    dataSourceFlags.fichasTecnicasPadrao = true;
+    return DEFAULT_FICHAS_TECNICAS;
+  } catch (err) {
+    reportApiError("loadFichasTecnicas", err);
+    dataSourceFlags.fichasTecnicasPadrao = true;
+    return DEFAULT_FICHAS_TECNICAS;
+  }
+}
+
+export async function saveFichasTecnicas(fichas: FichaTecnica[]): Promise<void> {
+  await writeStorage(FICHAS_KEY, fichas, undefined, "Não foi possível salvar as fichas técnicas.");
+  dataSourceFlags.fichasTecnicasPadrao = false;
+}
+
+// ============================================================================
+// OPs (tabela pedidos_op + pedidos de app_storage)
+// ============================================================================
+
+export async function ensureOpInPedidosOp(
+  opId: string,
+  orderContext?: {
+    cliente?: string;
+    descricaoItem?: string;
+    material?: string;
+    quantidade?: string | number;
+  }
+): Promise<boolean> {
+  if (!opId || opId === "OP-EXT") return false;
+  try {
+    const checkRes = await rest(`pedidos_op?id=eq.${encodeURIComponent(opId)}&select=id`);
+    if (checkRes.ok) {
+      const existing = await rows<{ id: string }>(checkRes);
+      if (existing.length > 0) return true;
+    }
+
+    const insertRes = await rest("pedidos_op?select=id", {
+      method: "POST",
+      prefer: "resolution=merge-duplicates,return=representation",
+      body: {
+        id: opId,
+        numero_op: opId.replace(/^PED-/i, ""),
+        cliente: orderContext?.cliente || "Cliente Forpack",
+        descricao_item: orderContext?.descricaoItem || "Bobina Semi-Acabada",
+        material: orderContext?.material || "PEBD",
+        quantidade_planejada_kg: Number(orderContext?.quantidade) || 0,
+        status_producao: "EM PRODUÇÃO",
+      },
+    });
+    return insertRes.ok;
+  } catch (err) {
+    console.warn("Aviso ao sincronizar OP para pedidos_op:", err);
+    return false;
+  }
+}
+
+export interface OpAtiva {
+  id: string;
+  cliente: string;
+  descricao_item: string;
+  quantidade_planejada_kg: number;
+  material: string;
+  status_producao?: string;
+}
+
+/**
+ * OPs de pedidos_op somadas às OPs de app_storage (pedido:*).
+ * Antes, a parte de app_storage era cortada em 500 pedidos sem aviso: acima disso,
+ * OPs sumiam da lista. Agora lê todas as páginas.
+ */
+export async function loadActiveOps(limit = 300): Promise<OpAtiva[]> {
+  const map = new Map<string, OpAtiva>();
+
+  try {
+    const res = await rest(
+      `pedidos_op?select=id,cliente,descricao_item,quantidade_planejada_kg,material,status_producao&order=id.desc&limit=${limit}`
+    );
+    if (!res.ok) throw await failure(res, "Não foi possível carregar as OPs (pedidos_op).");
+
+    const list = await rows<{
+      id?: string;
+      cliente?: string;
+      descricao_item?: string;
+      quantidade_planejada_kg?: number | string;
+      material?: string;
+      status_producao?: string;
+    }>(res);
+
+    list.forEach((op) => {
+      if (op && op.id) {
+        map.set(op.id, {
+          id: op.id,
+          cliente: op.cliente || "",
+          descricao_item: op.descricao_item || "",
+          quantidade_planejada_kg: Number(op.quantidade_planejada_kg) || 0,
+          material: op.material || "",
+          status_producao: op.status_producao || "EM PRODUÇÃO",
+        });
+      }
+    });
+  } catch (e) {
+    reportApiError("loadActiveOps/pedidos_op", e);
+  }
+
+  // OPs persistidas em app_storage
+  try {
+    const pedidoRows = await loadRows({ prefix: "pedido:" });
+    for (const row of pedidoRows) {
+      try {
+        const ord = JSON.parse(row.value) as Order;
+        const opId = ord.id || row.key.replace(/^pedido:/, "");
+        if (opId && !map.has(opId)) {
+          map.set(opId, {
+            id: opId,
+            cliente: ord.cliente || "Cliente",
+            descricao_item: ord.descricaoItem || "Produto",
+            quantidade_planejada_kg: Number(ord.quantidade) || 0,
+            material: ord.material || "",
+            status_producao: ord.statusProducao || "EM PRODUÇÃO",
+          });
+        }
+      } catch {
+        /* registro com JSON inválido: ignora */
+      }
+    }
+  } catch (storageErr) {
+    reportApiError("loadActiveOps/app_storage", storageErr);
+  }
+
+  return Array.from(map.values());
+}
+
+// ============================================================================
+// BOBINAS SEMIACABADAS (WIP)
+// ============================================================================
+
+export async function loadBobinasWIP(filters?: {
+  op_id?: string;
+  status?: string;
+  setor?: string;
+}): Promise<BobinaSemiAcabada[]> {
+  try {
+    let path = "estoque_semiacabados?select=*&order=created_at.desc,id.asc";
+    if (filters?.op_id) path += `&op_id=eq.${encodeURIComponent(filters.op_id)}`;
+    if (filters?.status && filters.status !== "TODOS") path += `&status=eq.${encodeURIComponent(filters.status)}`;
+    if (filters?.setor && filters.setor !== "TODOS") path += `&setor_origem=eq.${encodeURIComponent(filters.setor)}`;
+
+    return await fetchAllPages<BobinaSemiAcabada>(path, "Não foi possível carregar as bobinas em processo.");
+  } catch (err) {
+    reportApiError("loadBobinasWIP", err);
+    return [];
+  }
+}
+
+let syncPaletesPromise: Promise<number> | null = null;
+
+export async function saveBobinaWIP(
+  bobina: Partial<BobinaSemiAcabada>,
+  orderContext?: {
+    cliente?: string;
+    descricaoItem?: string;
+    material?: string;
+    quantidade?: string | number;
+  }
+): Promise<BobinaSemiAcabada> {
+  let existingId = bobina.id;
+
+  // Sem ID mas com numero_bobina: verifica se já existe, para nunca duplicar
+  if (!existingId && bobina.numero_bobina) {
+    try {
+      const checkRes = await rest(
+        `estoque_semiacabados?numero_bobina=eq.${encodeURIComponent(bobina.numero_bobina.trim())}&select=id,status&limit=1`
+      );
+      if (checkRes.ok) {
+        const found = await rows<{ id: string }>(checkRes);
+        if (found.length > 0) existingId = found[0].id;
+      }
+    } catch (e) {
+      console.warn("Erro ao verificar duplicidade de bobina WIP:", e);
+    }
+  }
+
+  const isNew = !existingId;
+  const path = isNew
+    ? "estoque_semiacabados?select=*"
+    : `estoque_semiacabados?id=eq.${encodeURIComponent(existingId!)}&select=*`;
+  const method = isNew ? "POST" : "PATCH";
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const body: any = { ...bobina, updated_at: new Date().toISOString() };
+  delete body.id; // evita conflito de chave primária no payload
+
+  // Bobina nova ligada a uma OP: garante que a OP exista em pedidos_op
+  if (isNew && body.op_id) {
+    const exists = await ensureOpInPedidosOp(body.op_id, orderContext);
+    if (!exists) body.op_id = null;
+  }
+
+  const send = () => rest(path, { method, body, prefer: "return=representation" });
+
+  let res = await send();
+
+  // Se a chave estrangeira (23503) reclamar da OP, grava sem op_id
+  if (!res.ok && body.op_id) {
+    const errText = await res.text();
+    if (errText.includes("23503") || errText.includes("foreign key")) {
+      console.warn("Foreign key atingida em saveBobinaWIP; gravando com op_id = null");
+      body.op_id = null;
+      res = await send();
+    } else {
+      throw new ApiError(`Não foi possível salvar a bobina WIP: ${errText}`, res.status);
+    }
+  }
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new ApiError(`Não foi possível salvar a bobina WIP: ${errText}`, res.status);
+  }
+
+  const result = await rows<BobinaSemiAcabada>(res);
+  if (!result[0]) throw new ApiError("A bobina não foi confirmada pelo banco.", 500);
+  return result[0];
+}
+
+/**
+ * Sincroniza as bobinas pesadas nos paletes/romaneios de Extrusão com a tabela
+ * estoque_semiacabados (WIP). Chamadas simultâneas compartilham a mesma execução.
+ */
+export async function syncPaletesExtrusaoToWip(): Promise<number> {
+  if (syncPaletesPromise) {
+    return syncPaletesPromise;
+  }
+
+  syncPaletesPromise = (async () => {
+    try {
+      const rowsPaletes = await loadRows({ prefix: "palete:" });
+
+      const existingWip = await loadBobinasWIP();
+      const existingBobinaNumbers = new Set(
+        existingWip.map((b) => (b.numero_bobina || "").trim().toUpperCase())
+      );
+
+      let syncedCount = 0;
+
+      for (const row of rowsPaletes) {
+        try {
+          const palete = JSON.parse(row.value) as PaleteRomaneio;
+          const isExtrusaoPal = (palete.setor || "").toUpperCase().includes("EXTRUS");
+          if (!isExtrusaoPal || !Array.isArray(palete.itens) || palete.itens.length === 0) {
+            continue;
+          }
+
+          const palId = palete.numeroPalete || palete.id;
+          const opId = palete.opId || palete.numeroOp || palete.numeroPedido || "";
+
+          let parsedLarg: number | null = null;
+          let parsedEsp: number | null = null;
+          if (palete.medidas) {
+            const parts = palete.medidas.split(/[xX*]/);
+            if (parts.length >= 2) {
+              const l = parseFloat(parts[0].replace(",", "."));
+              const e = parseFloat(parts[1].replace(",", "."));
+              if (!isNaN(l) && l > 0) parsedLarg = l;
+              if (!isNaN(e) && e > 0) parsedEsp = e < 1 ? Math.round(e * 1000) : e;
+            }
+          }
+
+          for (const item of palete.itens) {
+            const codBobina = item.codigoBobina || `BOB-${item.posicao.toString().padStart(2, "0")}`;
+            const numBobinaFull = `${palId}-${codBobina}`.trim().toUpperCase();
+
+            if (!existingBobinaNumbers.has(numBobinaFull)) {
+              await saveBobinaWIP(
+                {
+                  op_id: opId || undefined,
+                  numero_bobina: `${palId}-${codBobina}`,
+                  setor_origem: "EXTRUSÃO",
+                  setor_destino: palete.setorDestino || "IMPRESSÃO",
+                  peso_liquido_kg: item.pesoLiquido || item.pesoBruto,
+                  largura_mm: parsedLarg,
+                  espessura_micras: parsedEsp,
+                  status: "DISPONIVEL",
+                  data_fabricacao: palete.data || new Date().toISOString().slice(0, 10),
+                  operador: palete.operador || "Operador Extrusão",
+                },
+                {
+                  cliente: palete.cliente,
+                  descricaoItem: palete.descricaoItem,
+                }
+              );
+              existingBobinaNumbers.add(numBobinaFull);
+              syncedCount++;
+            }
+          }
+        } catch (itemErr) {
+          console.warn("Aviso ao sincronizar bobina de palete para WIP:", itemErr);
+        }
+      }
+
+      return syncedCount;
+    } catch (err) {
+      console.error("Erro em syncPaletesExtrusaoToWip:", err);
+      return 0;
+    } finally {
+      syncPaletesPromise = null;
+    }
+  })();
+
+  return syncPaletesPromise;
+}
+
+export async function updateStatusBobinaWIP(
+  id: string,
+  status: StatusBobina,
+  setor_destino?: string | null
+): Promise<void> {
+  const body: Record<string, unknown> = { status, updated_at: new Date().toISOString() };
+  if (setor_destino !== undefined) body.setor_destino = setor_destino;
+
+  const res = await rest(`estoque_semiacabados?id=eq.${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body,
+  });
+  if (!res.ok) throw await failure(res, "Não foi possível atualizar o status da bobina.");
+}
+
+export interface ConsumoBobinaWipParams {
+  bobinaId: string;
+  pesoConsumidoKg: number;
+  baixaTotal: boolean;
+  opId?: string;
+  setor?: string;
+  maquinaNome?: string;
+  operador?: string;
+}
+
+/**
+ * Registra o consumo de uma bobina semiacabada (WIP) no apontamento de produção.
+ * Deduz o peso consumido. Se baixaTotal for true ou o saldo zerar, marca como CONSUMIDA;
+ * senão mantém DISPONIVEL com o saldo residual. Gera a movimentação de estoque.
+ * (Atenção: lê o saldo e depois grava. Dois consumos simultâneos da MESMA bobina
+ * podem se sobrescrever; o ideal futuro é uma função no banco que faça isso de forma atômica.)
+ */
+export async function consumirBobinaWip(
+  params: ConsumoBobinaWipParams
+): Promise<BobinaSemiAcabada | null> {
+  try {
+    const getRes = await rest(
+      `estoque_semiacabados?id=eq.${encodeURIComponent(params.bobinaId)}&select=*`
+    );
+    if (!getRes.ok) {
+      throw new Error("Bobina não encontrada no estoque semiacabado.");
+    }
+    const found = await rows<BobinaSemiAcabada>(getRes);
+    if (found.length === 0) {
+      throw new Error("Bobina não encontrada no estoque.");
+    }
+    const bobina = found[0];
+    const pesoAtual = Number(bobina.peso_liquido_kg) || 0;
+    const pesoGasto = Math.min(pesoAtual, Math.max(0, params.pesoConsumidoKg));
+    const novoSaldo = Math.max(0, pesoAtual - pesoGasto);
+    const deveFinalizar = params.baixaTotal || novoSaldo <= 0.1;
+
+    const updateBody = {
+      peso_liquido_kg: deveFinalizar ? 0 : Number(novoSaldo.toFixed(2)),
+      status: deveFinalizar ? "CONSUMIDA" : "DISPONIVEL",
+      updated_at: new Date().toISOString(),
+    };
+
+    const patchRes = await rest(
+      `estoque_semiacabados?id=eq.${encodeURIComponent(params.bobinaId)}&select=*`,
+      { method: "PATCH", body: updateBody, prefer: "return=representation" }
+    );
+
+    if (!patchRes.ok) {
+      const errTxt = await patchRes.text();
+      throw new Error(`Erro ao atualizar saldo da bobina: ${errTxt}`);
+    }
+
+    const updatedRows = await rows<BobinaSemiAcabada>(patchRes);
+
+    // Movimentação de consumo no livro de estoque
+    try {
+      await saveMovimentacaoEstoque({
+        tipo_movimento: "CONSUMO_PRODUCAO",
+        tipo_item: "SEMIACABADO",
+        op_id: params.opId || bobina.op_id,
+        setor: params.setor || bobina.setor_destino,
+        quantidade: pesoGasto,
+        documento_referencia: bobina.numero_bobina,
+        observacao: deveFinalizar
+          ? `Consumo integral (${pesoGasto.toFixed(1)} kg) da bobina ${bobina.numero_bobina} na máquina ${params.maquinaNome || ""} (Op: ${params.operador || ""})`
+          : `Consumo parcial (${pesoGasto.toFixed(1)} kg) da bobina ${bobina.numero_bobina}. Saldo residual de ${novoSaldo.toFixed(1)} kg no pátio.`,
+      });
+    } catch (movErr) {
+      console.warn("Aviso ao registrar movimentação de consumo:", movErr);
+    }
+
+    return updatedRows[0] || null;
+  } catch (err) {
+    console.error("Erro em consumirBobinaWip:", err);
+    throw err;
+  }
+}
+
+export async function deleteBobinaWIP(id: string): Promise<void> {
+  const res = await rest(`estoque_semiacabados?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (!res.ok) throw await failure(res, "Não foi possível excluir a bobina WIP.");
+}
+
+// ============================================================================
+// MOVIMENTAÇÕES DE ESTOQUE (RASTREABILIDADE AUDITÁVEL)
+// ============================================================================
+
+export async function loadMovimentacoesEstoque(limit: number = 100): Promise<MovimentacaoEstoque[]> {
+  try {
+    const res = await rest(`estoque_movimentacoes?select=*&order=created_at.desc&limit=${limit}`);
+    if (!res.ok) throw await failure(res, "Não foi possível carregar as movimentações de estoque.");
+    return await rows<MovimentacaoEstoque>(res);
+  } catch (err) {
+    reportApiError("loadMovimentacoesEstoque", err);
+    return [];
+  }
+}
+
+export async function saveMovimentacaoEstoque(mov: Partial<MovimentacaoEstoque>): Promise<MovimentacaoEstoque> {
+  const res = await rest("estoque_movimentacoes?select=*", {
+    method: "POST",
+    body: {
+      tipo_movimento: mov.tipo_movimento,
+      tipo_item: mov.tipo_item || "INSUMO",
+      item_id: mov.item_id || null,
+      op_id: mov.op_id || null,
+      setor: mov.setor || null,
+      quantidade: Number(mov.quantidade) || 0,
+      custo_unitario: Number(mov.custo_unitario) || 0,
+      documento_referencia: mov.documento_referencia || null,
+      observacao: mov.observacao || null,
+    },
+    prefer: "return=representation",
+  });
+  if (!res.ok) throw await failure(res, "Erro ao salvar movimentação de estoque.");
+
+  const result = await rows<MovimentacaoEstoque>(res);
+  if (!result[0]) throw new ApiError("A movimentação não foi confirmada pelo banco.", 500);
+  return result[0];
+}
+
+// ============================================================================
+// PALETES & ROMANEIO DE PRODUTO ACABADO
+// ============================================================================
+
+export async function savePalete(palete: PaleteRomaneio, updatedAt?: string): Promise<WriteResult> {
+  const payload = { ...palete, updated_at: new Date().toISOString() };
+  return writeStorage(`palete:${palete.id}`, payload, updatedAt, "Não foi possível salvar o palete no banco de dados.");
+}
+
+export async function deletePalete(paleteId: string): Promise<void> {
+  await deleteStorage(`palete:${paleteId}`, "Não foi possível excluir o palete.");
+}

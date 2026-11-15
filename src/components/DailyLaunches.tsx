@@ -21,6 +21,7 @@ import {
 } from "../services/supabaseApi";
 import { PaleteRomaneioModal, printOfficialRomaneio, isBobinaMatchOrder, doesBobinaMatchSector } from "./PaleteRomaneioModal";
 import { PaletesListView } from "./PaletesListView";
+import { getEffectiveOrderDimensions } from "../services/opTechnicalSheetService";
 import {
   FileText,
   ArrowUpRight,
@@ -166,6 +167,7 @@ export function DailyLaunches({
   onEditRecord,
   onRefresh,
   onRegisterProduction,
+  lockedSector,
 }: {
   records: Production[];
   allRecords?: Production[];
@@ -180,16 +182,23 @@ export function DailyLaunches({
   selectedMachine: string;
   onDate: (value: string) => void;
   onMachine: (value: string) => void;
-  onOpen: (order: Order) => void;
+  onOpen: (order: Order, focusSector?: Sector) => void;
   onEditRecord?: (record: Production) => void;
   onRefresh?: () => Promise<void>;
   onRegisterProduction?: (order: Order, input: Production) => Promise<string | undefined | void>;
+  lockedSector?: Sector;
 }) {
   // Modo de exibição: Terminal de Chão de Fábrica (Cards) vs Histórico Tabular vs Paletes & Romaneios
   const [viewMode, setViewMode] = useState<"terminal" | "historico" | "paletes">("terminal");
 
   // Filtro de Setor / Totem
-  const [activeSector, setActiveSector] = useState<SectorFilter>("TODOS");
+  const [activeSector, setActiveSector] = useState<SectorFilter>(lockedSector || "TODOS");
+
+  useEffect(() => {
+    if (lockedSector) {
+      setActiveSector(lockedSector);
+    }
+  }, [lockedSector]);
 
   // Paletes consolidados (utiliza banco Supabase ou semente visual)
   const allPaletes = useMemo(() => {
@@ -379,7 +388,7 @@ export function DailyLaunches({
   const loadWipBobinasList = async () => {
     setWipLoading(true);
     try {
-      const list = await loadBobinasWIP();
+      const list = await loadBobinasWIP({ status: "DISPONIVEL" });
       setWipBobinas(list);
     } catch (e) {
       console.warn("Aviso ao carregar bobinas WIP no painel:", e);
@@ -387,10 +396,6 @@ export function DailyLaunches({
       setWipLoading(false);
     }
   };
-
-  useEffect(() => {
-    loadWipBobinasList();
-  }, []);
 
   const notify = (msg: string) => {
     setToastMessage(msg);
@@ -694,11 +699,21 @@ export function DailyLaunches({
     return list;
   }, [records, selectedMachine, activeSector, searchQuery, machines, orders]);
 
-  // Totais do dia selecionado para os cards de topo
-  const produced = records.reduce((sum, record) => sum + number(record.qtdProduzido), 0);
-  const scraps = records.reduce((sum, record) => sum + number(record.aparas), 0);
-  const cuttings = records.reduce((sum, record) => sum + number(record.picote), 0);
-  const distinctOperators = new Set(records.map(record => record.operador).filter(Boolean)).size;
+  // Totais do dia selecionado para os cards de topo (respeita setor travado quando aplicável)
+  const kpiRecords = useMemo(() => {
+    if (!lockedSector) return records;
+    const ids = new Set(
+      machines
+        .filter(m => m.setor.toUpperCase().trim() === lockedSector.toUpperCase().trim())
+        .map(m => m.id)
+    );
+    return records.filter(r => r.maquinaId && ids.has(r.maquinaId));
+  }, [records, machines, lockedSector]);
+
+  const produced = kpiRecords.reduce((sum, record) => sum + number(record.qtdProduzido), 0);
+  const scraps = kpiRecords.reduce((sum, record) => sum + number(record.aparas), 0);
+  const cuttings = kpiRecords.reduce((sum, record) => sum + number(record.picote), 0);
+  const distinctOperators = new Set(kpiRecords.map(record => record.operador).filter(Boolean)).size;
 
   // Abrir modal de apontamento para a máquina
   const handleOpenLaunchModal = (machine: Machine, order: Order | null) => {
@@ -712,14 +727,19 @@ export function DailyLaunches({
     const seq = String(existingBobinasCount + 1).padStart(2, "0");
     const suggestedBobina = opNumber ? `BOB-${opNumber}-${seq}` : `BOB-${Date.now().toString().slice(-4)}`;
 
-    // Extrair largura e espessura do item se houver
-    let parsedLargura = "";
-    let parsedEspessura = "";
-    if (order?.descricaoItem) {
-      const matchLargura = order.descricaoItem.match(/(\d+)\s*mm/i) || order.descricaoItem.match(/(\d+)\s*cm/i);
-      if (matchLargura) parsedLargura = matchLargura[1];
-      const matchMicras = order.descricaoItem.match(/(\d+)\s*mic/i) || order.descricaoItem.match(/(\d+)\s*µm/i);
-      if (matchMicras) parsedEspessura = matchMicras[1];
+    // Prioriza dimensões da Ficha Técnica de Extrusão antes de tentar extrair do texto
+    const dims = getEffectiveOrderDimensions(order);
+    let parsedLargura = dims.larguraMm ? String(dims.larguraMm) : "";
+    let parsedEspessura = dims.espessuraMicras ? String(dims.espessuraMicras) : "";
+    if ((!parsedLargura || !parsedEspessura) && order?.descricaoItem) {
+      if (!parsedLargura) {
+        const matchLargura = order.descricaoItem.match(/(\d+)\s*mm/i) || order.descricaoItem.match(/(\d+)\s*cm/i);
+        if (matchLargura) parsedLargura = matchLargura[1];
+      }
+      if (!parsedEspessura) {
+        const matchMicras = order.descricaoItem.match(/(\d+)\s*mic/i) || order.descricaoItem.match(/(\d+)\s*µm/i);
+        if (matchMicras) parsedEspessura = matchMicras[1];
+      }
     }
 
     setFormData({
@@ -742,7 +762,9 @@ export function DailyLaunches({
     setSelectedWipBobina(null);
     setWipScanInput("");
     setWipBaixaTotal(false);
-    loadWipBobinasList();
+    if (!isExtrusao) {
+      loadWipBobinasList();
+    }
     setActiveModal({ machine, order });
   };
 
@@ -1163,8 +1185,8 @@ export function DailyLaunches({
       <section className="metrics">
         <Metric
           label="Apontamentos hoje"
-          value={records.length}
-          detail="Registros no turno"
+          value={kpiRecords.length}
+          detail={lockedSector ? `Registros · ${lockedSector}` : "Registros no turno"}
           tone="blue"
         />
         <Metric
@@ -1193,25 +1215,31 @@ export function DailyLaunches({
           <div className="flex items-center gap-3 flex-wrap">
             {/* TABS DE SETOR */}
             <div className="tabs">
-              {(
-                [
-                  "TODOS",
-                  "EXTRUSÃO",
-                  "IMPRESSÃO",
-                  "CORTE",
-                  "LAMINAÇÃO",
-                  "REBOBINADEIRA",
-                ] as SectorFilter[]
-              ).map(sec => (
-                <button
-                  key={sec}
-                  type="button"
-                  className={activeSector === sec ? "tab active" : "tab"}
-                  onClick={() => setActiveSector(sec)}
-                >
-                  {sec === "TODOS" ? "Todos os setores" : sec}
+              {lockedSector ? (
+                <button type="button" className="tab active">
+                  Setor: {lockedSector}
                 </button>
-              ))}
+              ) : (
+                (
+                  [
+                    "TODOS",
+                    "EXTRUSÃO",
+                    "IMPRESSÃO",
+                    "CORTE",
+                    "LAMINAÇÃO",
+                    "REBOBINADEIRA",
+                  ] as SectorFilter[]
+                ).map(sec => (
+                  <button
+                    key={sec}
+                    type="button"
+                    className={activeSector === sec ? "tab active" : "tab"}
+                    onClick={() => setActiveSector(sec)}
+                  >
+                    {sec === "TODOS" ? "Todos os setores" : sec}
+                  </button>
+                ))
+              )}
             </div>
 
             {/* SELETOR DE MODO: CARDS VS TABELA VS PALETES */}
@@ -1701,9 +1729,9 @@ export function DailyLaunches({
                           {activeOrder && (
                             <button
                               type="button"
-                              onClick={() => onOpen(activeOrder)}
+                              onClick={() => onOpen(activeOrder, machine.setor.toUpperCase() as Sector)}
                               className="h-8.5 px-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-md text-xs font-semibold transition flex items-center justify-center cursor-pointer shadow-2xs active:scale-95"
-                              title="Ver ficha completa da OP"
+                              title={`Ver ficha técnica da OP (${machine.setor})`}
                             >
                               <span>Ficha OP</span>
                             </button>
@@ -1712,9 +1740,9 @@ export function DailyLaunches({
                       ) : activeOrder ? (
                         <button
                           type="button"
-                          onClick={() => onOpen(activeOrder)}
+                          onClick={() => onOpen(activeOrder, machine.setor.toUpperCase() as Sector)}
                           className="h-8.5 px-3 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-md text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-95"
-                          title="Ver ficha completa da OP"
+                          title={`Ver ficha técnica da OP (${machine.setor})`}
                         >
                           <span>Ficha OP</span>
                         </button>
@@ -1849,7 +1877,7 @@ export function DailyLaunches({
                               <button
                                 type="button"
                                 className="secondary"
-                                onClick={() => onOpen(order)}
+                                onClick={() => onOpen(order, (machine?.setor?.toUpperCase() as Sector) || undefined)}
                               >
                                 Ficha OP
                               </button>

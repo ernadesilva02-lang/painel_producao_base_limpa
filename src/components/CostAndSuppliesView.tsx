@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Insumo, InsumoCategoria, CustoSetorConfig, FichaTecnica, Sector, SECTORS, PRODUCT_CATEGORIES } from "../types/forpack";
+import { Insumo, InsumoCategoria, CustoSetorConfig, FichaTecnica, FichaTecnicaItem, ProductCategory, Sector, SECTORS, PRODUCT_CATEGORIES } from "../types/forpack";
 import {
   loadInsumos,
   saveInsumo,
@@ -10,6 +10,7 @@ import {
   saveFichasTecnicas,
   DEFAULT_CUSTOS_SETORES,
 } from "../services/supabaseApi";
+import { matchInsumoForFormulaItem } from "../services/opTechnicalSheetService";
 import {
   Coins,
   Package,
@@ -56,6 +57,8 @@ export function CostAndSuppliesView() {
   // Fichas Tecnicas state
   const [fichas, setFichas] = useState<FichaTecnica[]>([]);
   const [selectedFicha, setSelectedFicha] = useState<FichaTecnica | null>(null);
+  const [editingFicha, setEditingFicha] = useState<FichaTecnica | null>(null);
+  const [savingFicha, setSavingFicha] = useState(false);
   const [simWeightKg, setSimWeightKg] = useState<number>(1000);
 
   const [notification, setNotification] = useState<{ msg: string; type: "success" | "error" } | null>(null);
@@ -170,6 +173,87 @@ export function CostAndSuppliesView() {
       showNotification("Erro ao salvar custos de setor.", "error");
     } finally {
       setSavingCustos(false);
+    }
+  };
+
+  // --- Handlers Fichas Técnicas (BOM) ---
+  const handleStartNewBom = () => {
+    const defaultInsumo = insumos.find(i => i.categoria === "RESINA") || insumos[0];
+    setEditingFicha({
+      id: `ft-custom-${Date.now().toString(36)}`,
+      categoriaProduto: "SACO_LISO",
+      nomePadrao: "Nova Estrutura Padrão",
+      setoresProcesso: ["EXTRUSÃO", "CORTE"],
+      composicao: defaultInsumo
+        ? [
+            {
+              insumo_id: defaultInsumo.id,
+              insumo_codigo: defaultInsumo.codigo,
+              insumo_nome: defaultInsumo.nome,
+              proporcao_percentual: 100,
+              custo_estimado_kg: defaultInsumo.custo_unitario_medio,
+            },
+          ]
+        : [{ insumo_nome: "Resina PEBD", proporcao_percentual: 100, custo_estimado_kg: 8.45 }],
+      perdaEstimadaPct: 3.0,
+      velocidadeMediaKgHora: 50,
+      observacoes: "",
+    });
+  };
+
+  const handleSaveBom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingFicha) return;
+    const sumPct = Math.round(
+      editingFicha.composicao.reduce((acc, c) => acc + (Number(c.proporcao_percentual) || 0), 0) * 100
+    ) / 100;
+    if (Math.abs(sumPct - 100) > 0.05) {
+      showNotification(`A composição da BOM soma ${sumPct.toFixed(1)}%. Ajuste para fechar em 100,0%.`, "error");
+      return;
+    }
+    if (!editingFicha.nomePadrao.trim() || editingFicha.setoresProcesso.length === 0) {
+      showNotification("Informe o nome padrão e ao menos 1 setor na rota.", "error");
+      return;
+    }
+
+    setSavingFicha(true);
+    try {
+      const existsIdx = fichas.findIndex(f => f.id === editingFicha.id);
+      const nextFichas =
+        existsIdx >= 0
+          ? fichas.map(f => (f.id === editingFicha.id ? editingFicha : f))
+          : [...fichas, editingFicha];
+      await saveFichasTecnicas(nextFichas);
+      setFichas(nextFichas);
+      setSelectedFicha(editingFicha);
+      setEditingFicha(null);
+      showNotification(`Ficha técnica "${editingFicha.nomePadrao}" salva com sucesso!`);
+    } catch (err) {
+      showNotification("Erro ao salvar ficha técnica padrão.", "error");
+    } finally {
+      setSavingFicha(false);
+    }
+  };
+
+  const handleDeleteBom = async (fichaId: string, nome: string) => {
+    if (fichas.length <= 1) {
+      showNotification("Mantenha ao menos 1 ficha técnica padrão cadastrada.", "error");
+      return;
+    }
+    if (!window.confirm(`Deseja remover a ficha técnica padrão "${nome}"?`)) return;
+    const nextFichas = fichas.filter(f => f.id !== fichaId);
+    try {
+      await saveFichasTecnicas(nextFichas);
+      setFichas(nextFichas);
+      if (selectedFicha?.id === fichaId) {
+        setSelectedFicha(nextFichas[0] || null);
+      }
+      if (editingFicha?.id === fichaId) {
+        setEditingFicha(null);
+      }
+      showNotification("Ficha técnica removida.");
+    } catch {
+      showNotification("Erro ao remover ficha técnica.", "error");
     }
   };
 
@@ -682,42 +766,309 @@ export function CostAndSuppliesView() {
         </div>
       )}
 
-      {/* TAB 3: FICHAS TÉCNICAS & SIMULADOR DE CUSTO/KG */}
+      {/* TAB 3: FICHAS TÉCNICAS (BOM) — EDITOR COMPLETO + SIMULADOR */}
       {activeTab === "fichas" && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Col 1: Lista de Fichas */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-xs space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
               <h3 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider flex items-center gap-1.5">
                 <Layers size={15} className="text-orange-600" /> Estruturas Padrão (BOM)
               </h3>
+              <button
+                type="button"
+                onClick={handleStartNewBom}
+                className="px-2.5 py-1 bg-orange-600 hover:bg-orange-700 text-white rounded-md text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Plus size={12} /> Nova BOM
+              </button>
             </div>
 
             <div className="space-y-2">
               {fichas.map(ficha => (
                 <button
                   key={ficha.id}
-                  onClick={() => setSelectedFicha(ficha)}
-                  className={`w-full text-left p-3 rounded-lg border text-xs transition ${
-                    selectedFicha?.id === ficha.id
+                  type="button"
+                  onClick={() => {
+                    setSelectedFicha(ficha);
+                    setEditingFicha(null);
+                  }}
+                  className={`w-full text-left p-3 rounded-lg border text-xs transition cursor-pointer ${
+                    selectedFicha?.id === ficha.id && !editingFicha
                       ? "border-orange-500 bg-orange-50/50 shadow-xs"
                       : "border-slate-200 hover:border-slate-300 bg-white"
                   }`}
                 >
                   <span className="font-bold text-slate-900 block">{ficha.nomePadrao}</span>
                   <div className="flex items-center gap-1.5 mt-1 text-[11px] text-slate-500">
-                    <span className="px-1.5 py-0.5 bg-slate-100 rounded text-slate-700 font-mono">
+                    <span className="font-mono text-slate-700 font-semibold">
                       {ficha.categoriaProduto}
                     </span>
-                    <span>• {ficha.setoresProcesso.join(" → ")}</span>
+                    <span>· {ficha.setoresProcesso.join(" → ")}</span>
                   </div>
                 </button>
               ))}
             </div>
           </div>
 
-          {/* Col 2 & 3: Detalhes & Simulador de Custo */}
-          {selectedFicha && (
+          {/* Col 2 & 3: Editor BOM ou Detalhes + Simulador */}
+          {editingFicha ? (
+            <form onSubmit={handleSaveBom} className="lg:col-span-2 bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4 text-xs">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <span className="text-[11px] font-bold text-orange-600 uppercase">Editor de Ficha Técnica (BOM)</span>
+                  <h3 className="text-base font-extrabold text-slate-900">{editingFicha.nomePadrao || "Nova Ficha"}</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingFicha(null)}
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg cursor-pointer"
+                >
+                  Cancelar
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Nome da Estrutura Padrão *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editingFicha.nomePadrao}
+                    onChange={e => setEditingFicha({ ...editingFicha, nomePadrao: e.target.value })}
+                    className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg font-medium text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Categoria de Produto *</label>
+                  <select
+                    value={editingFicha.categoriaProduto}
+                    onChange={e => setEditingFicha({ ...editingFicha, categoriaProduto: e.target.value as ProductCategory })}
+                    className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg font-medium text-slate-900"
+                  >
+                    {PRODUCT_CATEGORIES.map(c => (
+                      <option key={c.value} value={c.value}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Perda Estimada Padrão (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min="0"
+                    value={editingFicha.perdaEstimadaPct}
+                    onChange={e => setEditingFicha({ ...editingFicha, perdaEstimadaPct: parseFloat(e.target.value) || 0 })}
+                    className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg font-mono text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Velocidade Média (kg/h)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    value={editingFicha.velocidadeMediaKgHora}
+                    onChange={e => setEditingFicha({ ...editingFicha, velocidadeMediaKgHora: parseFloat(e.target.value) || 1 })}
+                    className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg font-mono text-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1.5">Rota de Setores do Processo</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {SECTORS.map(sec => {
+                    const active = editingFicha.setoresProcesso.includes(sec);
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        onClick={() => {
+                          const exists = editingFicha.setoresProcesso.includes(sec);
+                          const next = exists
+                            ? editingFicha.setoresProcesso.filter(s => s !== sec)
+                            : SECTORS.filter(s => editingFicha.setoresProcesso.includes(s) || s === sec);
+                          if (next.length > 0) setEditingFicha({ ...editingFicha, setoresProcesso: next });
+                        }}
+                        className={`h-8 px-3 rounded-lg border text-xs font-semibold cursor-pointer transition ${
+                          active
+                            ? "bg-slate-900 text-white border-slate-900"
+                            : "bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100"
+                        }`}
+                      >
+                        {sec}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Composição ligada ao cadastro de insumos */}
+              <div className="space-y-2">
+                {(() => {
+                  const sumPct =
+                    Math.round(
+                      editingFicha.composicao.reduce((acc, c) => acc + (Number(c.proporcao_percentual) || 0), 0) * 100
+                    ) / 100;
+                  const validSum = Math.abs(sumPct - 100) <= 0.05;
+                  return (
+                    <>
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-bold text-slate-800 uppercase tracking-wide">
+                          Composição Vinculada aos Insumos ({sumPct.toFixed(1)}%)
+                        </h4>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const ins = insumos[0];
+                            const nextItem: FichaTecnicaItem = {
+                              insumo_id: ins?.id,
+                              insumo_codigo: ins?.codigo,
+                              insumo_nome: ins?.nome || "Insumo",
+                              proporcao_percentual: Math.max(0, Math.round((100 - sumPct) * 10) / 10),
+                              custo_estimado_kg: ins?.custo_unitario_medio || 8.0,
+                            };
+                            setEditingFicha({
+                              ...editingFicha,
+                              composicao: [...editingFicha.composicao, nextItem],
+                            });
+                          }}
+                          className="h-7 px-2.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-md font-semibold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Plus size={12} /> Adicionar Insumo
+                        </button>
+                      </div>
+
+                      <div
+                        className={`px-3 py-2 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 ${
+                          validSum
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                            : "bg-red-50 border-red-200 text-red-800"
+                        }`}
+                      >
+                        {validSum ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
+                        <span>
+                          {validSum
+                            ? "Composição fechada em 100,0%. Pronta para salvar."
+                            : `Faltam ${(100 - sumPct).toFixed(1)}% para completar 100,0%.`}
+                        </span>
+                      </div>
+                    </>
+                  );
+                })()}
+
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600 font-semibold">
+                        <th className="py-2 px-3">Insumo Real do Cadastro</th>
+                        <th className="py-2 px-3 text-right w-28">Custo/kg</th>
+                        <th className="py-2 px-3 text-right w-28">% Fórmula</th>
+                        <th className="py-2 px-2 w-10" />
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {editingFicha.composicao.map((comp, idx) => {
+                        const matched = matchInsumoForFormulaItem(comp, insumos);
+                        const liveCost = matched?.custo_unitario_medio ?? comp.custo_estimado_kg ?? 0;
+                        return (
+                          <tr key={idx}>
+                            <td className="py-2 px-3">
+                              <select
+                                value={matched?.id || comp.insumo_id || ""}
+                                onChange={e => {
+                                  const sel = insumos.find(i => i.id === e.target.value);
+                                  if (!sel) return;
+                                  const next = [...editingFicha.composicao];
+                                  next[idx] = {
+                                    ...next[idx],
+                                    insumo_id: sel.id,
+                                    insumo_codigo: sel.codigo,
+                                    insumo_nome: sel.nome,
+                                    custo_estimado_kg: sel.custo_unitario_medio,
+                                  };
+                                  setEditingFicha({ ...editingFicha, composicao: next });
+                                }}
+                                className="w-full h-8 px-2 bg-white border border-slate-300 rounded-md"
+                              >
+                                <option value="">{comp.insumo_nome || "Selecione"}</option>
+                                {insumos.map(ins => (
+                                  <option key={ins.id} value={ins.id}>
+                                    {ins.codigo ? `${ins.codigo} — ` : ""}{ins.nome}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-600">
+                              {liveCost.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}
+                            </td>
+                            <td className="py-2 px-3 text-right">
+                              <input
+                                type="number"
+                                step="0.1"
+                                min="0"
+                                max="100"
+                                value={comp.proporcao_percentual}
+                                onChange={e => {
+                                  const val = parseFloat(e.target.value) || 0;
+                                  const next = [...editingFicha.composicao];
+                                  next[idx] = { ...next[idx], proporcao_percentual: val };
+                                  setEditingFicha({ ...editingFicha, composicao: next });
+                                }}
+                                className="w-20 h-8 px-2 bg-white border border-slate-300 rounded-md text-right font-mono font-bold"
+                              />
+                            </td>
+                            <td className="py-2 px-2 text-right">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = editingFicha.composicao.filter((_, i) => i !== idx);
+                                  setEditingFicha({ ...editingFicha, composicao: next });
+                                }}
+                                className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Observações Técnicas da BOM</label>
+                <textarea
+                  rows={2}
+                  value={editingFicha.observacoes || ""}
+                  onChange={e => setEditingFicha({ ...editingFicha, observacoes: e.target.value })}
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingFicha(null)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingFicha}
+                  className="px-5 py-2 bg-orange-600 hover:bg-orange-700 text-white font-bold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Save size={14} /> {savingFicha ? "Salvando..." : "Salvar Ficha BOM"}
+                </button>
+              </div>
+            </form>
+          ) : selectedFicha ? (
             <div className="lg:col-span-2 space-y-4">
               <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-xs space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
@@ -725,37 +1076,64 @@ export function CostAndSuppliesView() {
                     <span className="text-[11px] font-bold text-orange-600 uppercase">Ficha Técnica Selecionada</span>
                     <h3 className="text-base font-extrabold text-slate-900">{selectedFicha.nomePadrao}</h3>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs text-slate-500 font-medium">Fluxo:</span>
-                    <div className="flex items-center gap-1">
-                      {selectedFicha.setoresProcesso.map((st, i) => (
-                        <span key={st} className="px-2 py-0.5 bg-slate-100 border border-slate-200 rounded text-[11px] font-bold text-slate-700">
-                          {st} {i < selectedFicha.setoresProcesso.length - 1 && "→"}
-                        </span>
-                      ))}
-                    </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingFicha(JSON.parse(JSON.stringify(selectedFicha)))}
+                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Pencil size={12} /> Editar BOM
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteBom(selectedFicha.id, selectedFicha.nomePadrao)}
+                      className="px-2.5 py-1.5 bg-white hover:bg-red-50 text-red-600 border border-slate-200 rounded-lg text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 size={12} />
+                    </button>
                   </div>
                 </div>
 
-                {/* Composição de Matéria-Prima */}
+                {/* Rota do processo */}
+                <div className="flex items-center gap-2 text-xs text-slate-600">
+                  <span className="font-semibold">Rota:</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {selectedFicha.setoresProcesso.join(" → ")}
+                  </span>
+                </div>
+
+                {/* Composição de Matéria-Prima ligada ao custo real */}
                 <div>
                   <h4 className="text-xs font-bold text-slate-800 mb-2 uppercase tracking-wide">
                     Composição da Fórmula (% de Insumos por Kg)
                   </h4>
                   <div className="bg-slate-50 rounded-lg p-3 border border-slate-200 space-y-2">
-                    {selectedFicha.composicao.map((comp, idx) => (
-                      <div key={idx} className="flex items-center justify-between text-xs">
-                        <span className="font-semibold text-slate-700">{comp.insumo_nome}</span>
-                        <div className="flex items-center gap-3">
-                          <span className="font-mono text-slate-500">
-                            {comp.custo_estimado_kg?.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}/kg
-                          </span>
-                          <span className="font-mono font-bold bg-white px-2 py-0.5 rounded border border-slate-200 text-slate-900">
-                            {comp.proporcao_percentual}%
-                          </span>
+                    {selectedFicha.composicao.map((comp, idx) => {
+                      const matched = matchInsumoForFormulaItem(comp, insumos);
+                      const unitCost = matched?.custo_unitario_medio ?? comp.custo_estimado_kg ?? 0;
+                      return (
+                        <div key={idx} className="flex items-center justify-between text-xs">
+                          <div>
+                            <span className="font-semibold text-slate-800">{matched?.nome || comp.insumo_nome}</span>
+                            {matched ? (
+                              <span className="ml-2 text-[10px] text-emerald-700 font-semibold">
+                                · Vinculado ({matched.codigo})
+                              </span>
+                            ) : (
+                              <span className="ml-2 text-[10px] text-amber-700">· Estimado</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3 tabular-nums">
+                            <span className="font-mono text-slate-500">
+                              {unitCost.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })}/kg
+                            </span>
+                            <span className="font-mono font-bold bg-white px-2 py-0.5 rounded border border-slate-200 text-slate-900">
+                              {comp.proporcao_percentual}%
+                            </span>
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
 
@@ -780,14 +1158,13 @@ export function CostAndSuppliesView() {
                   </div>
 
                   {(() => {
-                    // Cálculo de Matéria-prima ponderada
-                    const custoMpKg = selectedFicha.composicao.reduce(
-                      (acc, c) => acc + (c.custo_estimado_kg || 8.0) * (c.proporcao_percentual / 100),
-                      0
-                    );
+                    const custoMpKg = selectedFicha.composicao.reduce((acc, c) => {
+                      const matched = matchInsumoForFormulaItem(c, insumos);
+                      const unitCost = matched?.custo_unitario_medio ?? c.custo_estimado_kg ?? 8.0;
+                      return acc + unitCost * (c.proporcao_percentual / 100);
+                    }, 0);
                     const custoMpTotal = custoMpKg * simWeightKg;
 
-                    // Cálculo operacional de máquinas envolvidas
                     const horasEstimadas = simWeightKg / (selectedFicha.velocidadeMediaKgHora || 40);
                     let custoOperacionalTotal = 0;
                     selectedFicha.setoresProcesso.forEach(st => {
@@ -798,7 +1175,6 @@ export function CostAndSuppliesView() {
                       }
                     });
 
-                    // Custo de Perda Padrão
                     const perdaKg = (simWeightKg * selectedFicha.perdaEstimadaPct) / 100;
                     const custoPerda = perdaKg * custoMpKg;
 
@@ -852,7 +1228,7 @@ export function CostAndSuppliesView() {
                 </div>
               </div>
             </div>
-          )}
+          ) : null}
         </div>
       )}
 

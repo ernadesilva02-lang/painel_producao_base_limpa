@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   StorageRow,
   Machine,
@@ -11,6 +11,10 @@ import {
   PRODUCT_CATEGORIES,
   StatusEvent,
   PaleteRomaneio,
+  UserAccessProfile,
+  Insumo,
+  FichaTecnica,
+  Sector,
 } from "./types/forpack";
 import {
   json,
@@ -24,7 +28,8 @@ import {
   group,
 } from "./utils/formatters";
 import {
-  loadRows,
+  loadRowsRecentes,
+  loadRecordsDoMes,
   saveOrder,
   createOrder,
   saveProduction,
@@ -34,7 +39,15 @@ import {
   savePalete,
   deletePalete,
   deleteProduction,
+  saveAccessProfiles,
+  loadInsumos,
+  loadFichasTecnicas,
+  DEFAULT_FICHAS_TECNICAS,
 } from "./services/supabaseApi";
+import {
+  ACCESS_STORAGE_KEY,
+  resolveUserPermissions,
+} from "./services/accessControl";
 import {
   LayoutDashboard,
   Clock,
@@ -52,14 +65,23 @@ import {
   Menu as MenuIcon,
   Database,
   Coins,
-  Download,
+  LogOut,
+  ShieldAlert,
 } from "lucide-react";
+import {
+  AuthSession,
+  restoreSession,
+  signOut,
+  onAuthSessionChange,
+  getDisplayInitials,
+} from "./services/authService";
+import { LoginScreen } from "./components/LoginScreen";
 
 import { DatabaseMigrationModal } from "./components/DatabaseMigrationModal";
 import { TechnicalClosureModal } from "./components/TechnicalClosureModal";
 import { CostAndSuppliesView } from "./components/CostAndSuppliesView";
 import { PcpCategorySummary, PcpQueueTable } from "./components/PcpQueueTable";
-import { RegistryPanel } from "./components/RegistryPanel";
+import { RegistryPanel, RegistryTab } from "./components/RegistryPanel";
 import { DailyLaunches, Metric } from "./components/DailyLaunches";
 import { DailySectorReport } from "./components/DailySectorReport";
 import { MonthlyProductionReport } from "./components/MonthlyProductionReport";
@@ -67,6 +89,7 @@ import { DeadlineCenter } from "./components/DeadlineCenter";
 import { MonthlyDashboard } from "./components/MonthlyDashboard";
 import { ProductionReport } from "./components/ProductionReport";
 import { OrderRow } from "./components/OrderRow";
+import { OpTechnicalSheetPanel } from "./components/OpTechnicalSheetPanel";
 import {
   EditProductionForm,
   ProgrammingForm,
@@ -91,11 +114,17 @@ const NAV_ITEMS = [
 ];
 
 export default function App() {
+  const [session, setSession] = useState<AuthSession | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [active, setActive] = useState("Visão geral");
   const [rows, setRows] = useState<StorageRow[]>([]);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("Todos ativos");
   const [selected, setSelected] = useState<Order | null>(null);
+  const [drawerTab, setDrawerTab] = useState<"resumo" | "ficha">("resumo");
+  const [drawerFocusSector, setDrawerFocusSector] = useState<Sector | undefined>(undefined);
+  const [insumosList, setInsumosList] = useState<Insumo[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [menu, setMenu] = useState(false);
@@ -118,7 +147,7 @@ export default function App() {
   const [dashboardMonth, setDashboardMonth] = useState(() =>
     new Date().toLocaleDateString("en-CA", { timeZone: "America/Fortaleza" }).slice(0, 7)
   );
-  const [registryKind, setRegistryKind] = useState<RegistryKind>("operadores");
+  const [registryKind, setRegistryKind] = useState<RegistryTab>("operadores");
   const [launchDate, setLaunchDate] = useState(() =>
     new Date().toLocaleDateString("en-CA", { timeZone: "America/Fortaleza" })
   );
@@ -139,12 +168,45 @@ export default function App() {
   const [monthlyOperator, setMonthlyOperator] = useState("Todos");
   const [monthlyOrder, setMonthlyOrder] = useState("Todas");
 
+  const loadedMonthsRef = useRef<Set<string>>(new Set());
+  const appliedInitialTabForRef = useRef<string | null>(null);
+
+  function getRecentCutoffMonth(): string {
+    const now = new Date();
+    const corte = new Date(now.getFullYear(), now.getMonth() - 3, 1);
+    return `${corte.getFullYear()}-${String(corte.getMonth() + 1).padStart(2, "0")}`;
+  }
+
+  function upsertLocalRow(key: string, valueObj: unknown, updatedAt = "") {
+    const serialized = JSON.stringify(valueObj);
+    setRows(prev => {
+      const idx = prev.findIndex(r => r.key === key);
+      const nextRow: StorageRow = { key, value: serialized, updated_at: updatedAt };
+      if (idx >= 0) {
+        const copy = prev.slice();
+        copy[idx] = nextRow;
+        return copy;
+      }
+      return [...prev, nextRow];
+    });
+  }
+
+  function removeLocalRow(key: string) {
+    setRows(prev => prev.filter(r => r.key !== key));
+  }
+
   async function refresh() {
     setLoading(true);
     setError("");
     try {
-      const dataRows = await loadRows();
+      const [dataRows, loadedInsumos] = await Promise.all([
+        loadRowsRecentes(3),
+        loadInsumos().catch(() => [] as Insumo[]),
+      ]);
+      loadedMonthsRef.current = new Set();
       setRows(dataRows);
+      if (loadedInsumos.length > 0) setInsumosList(loadedInsumos);
+      setHasLoadedOnce(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Erro ao carregar dados do Supabase.");
     } finally {
@@ -152,9 +214,96 @@ export default function App() {
     }
   }
 
+  async function ensureMonthsLoaded(months: string[]) {
+    if (!session) return;
+    const cutoff = getRecentCutoffMonth();
+    const toFetch = months.filter(m => /^\d{4}-\d{2}$/.test(m) && m < cutoff && !loadedMonthsRef.current.has(m));
+    if (toFetch.length === 0) return;
+
+    toFetch.forEach(m => loadedMonthsRef.current.add(m));
+    try {
+      const batches = await Promise.all(toFetch.map(m => loadRecordsDoMes(m)));
+      const incoming = batches.flat();
+      if (incoming.length === 0) return;
+      setRows(prev => {
+        const map = new Map(prev.map(r => [r.key, r]));
+        incoming.forEach(r => map.set(r.key, r));
+        return Array.from(map.values());
+      });
+    } catch (e) {
+      toFetch.forEach(m => loadedMonthsRef.current.delete(m));
+      console.warn("Aviso ao carregar histórico mensal:", e);
+    }
+  }
+
   useEffect(() => {
-    refresh();
+    let activeMount = true;
+    const unsubscribe = onAuthSessionChange(nextSession => {
+      if (!activeMount) return;
+      setSession(nextSession);
+      if (!nextSession) {
+        loadedMonthsRef.current = new Set();
+        appliedInitialTabForRef.current = null;
+        setHasLoadedOnce(false);
+        setRows([]);
+        setSelected(null);
+        setSelectedRecord(null);
+        setEditing(false);
+        setNewOrderOpen(false);
+        setTechnicalClosureOrder(null);
+        setError("");
+        setNotice("");
+      }
+    });
+
+    restoreSession()
+      .then(restored => {
+        if (!activeMount) return;
+        setSession(restored);
+      })
+      .finally(() => {
+        if (activeMount) setAuthLoading(false);
+      });
+
+    return () => {
+      activeMount = false;
+      unsubscribe();
+    };
   }, []);
+
+  const isAuthenticated = Boolean(session);
+
+  useEffect(() => {
+    if (!authLoading && isAuthenticated) {
+      void refresh();
+    }
+  }, [authLoading, isAuthenticated]);
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    if (active === "Visão geral" && dashboardMonth) {
+      void ensureMonthsLoaded([dashboardMonth]);
+    } else if (active === "Relatório diário" && dailyReportDate) {
+      void ensureMonthsLoaded([dailyReportDate.slice(0, 7)]);
+    } else if (active === "Painel mensal" || active === "Relatórios") {
+      const start = (active === "Painel mensal" ? monthlyStart : reportStart).slice(0, 7);
+      const end = (active === "Painel mensal" ? monthlyEnd : reportEnd).slice(0, 7) || new Date().toISOString().slice(0, 7);
+      if (/^\d{4}-\d{2}$/.test(start) && /^\d{4}-\d{2}$/.test(end) && start <= end) {
+        const list: string[] = [];
+        let [y, m] = start.split("-").map(Number);
+        const [ey, em] = end.split("-").map(Number);
+        while ((y < ey || (y === ey && m <= em)) && list.length < 24) {
+          list.push(`${y}-${String(m).padStart(2, "0")}`);
+          m++;
+          if (m > 12) {
+            m = 1;
+            y++;
+          }
+        }
+        void ensureMonthsLoaded(list);
+      }
+    }
+  }, [isAuthenticated, active, dashboardMonth, dailyReportDate, monthlyStart, monthlyEnd, reportStart, reportEnd]);
 
   const data = useMemo(() => {
     const orders = rows.filter(r => r.key.startsWith("pedido:")).map(r => json<Order>(r.value, {} as Order));
@@ -166,6 +315,8 @@ export default function App() {
       .map(r => ({ ...json<PaleteRomaneio>(r.value, {} as PaleteRomaneio), _key: r.key, _updatedAt: r.updated_at }));
     const machineRow = rows.find(r => r.key === "config:maquinas");
     const machines = machineRow ? json<Machine[]>(machineRow.value, []) : [];
+    const accessRow = rows.find(r => r.key === ACCESS_STORAGE_KEY);
+    const accessProfiles = accessRow ? json<UserAccessProfile[]>(accessRow.value, []) : [];
     const config = (key: string) => {
       const row = rows.find(item => item.key === key);
       return row ? json<string[]>(row.value, []) : [];
@@ -222,8 +373,70 @@ export default function App() {
       current[sector] = (current[sector] || 0) + number(record.qtdProduzido);
       totals.set(canonicalId, current);
     });
-    return { orders, records, totals, machines, operators, clients, products, materials, registries, paletes };
+    return { orders, records, totals, machines, operators, clients, products, materials, registries, paletes, accessProfiles };
   }, [rows]);
+
+  const fichasBom = useMemo(() => {
+    const row = rows.find(r => r.key === "config:fichas_tecnicas");
+    if (!row) return DEFAULT_FICHAS_TECNICAS;
+    const parsed = json<FichaTecnica[]>(row.value, []);
+    return parsed.length > 0 ? parsed : DEFAULT_FICHAS_TECNICAS;
+  }, [rows]);
+
+  const permissions = useMemo(
+    () => resolveUserPermissions(session?.user?.email, data.accessProfiles, hasLoadedOnce),
+    [session?.user?.email, data.accessProfiles, hasLoadedOnce]
+  );
+
+  function syncSheetDependencies() {
+    void loadInsumos().then(list => {
+      if (list.length > 0) setInsumosList(list);
+    });
+    void loadFichasTecnicas().then(list => {
+      if (list.length > 0) upsertLocalRow("config:fichas_tecnicas", list);
+    });
+  }
+
+  function openOrderDrawer(order: Order, tab: "resumo" | "ficha" = "resumo", focusSector?: Sector) {
+    setEditing(false);
+    setSelected(order);
+    const resolvedTab = permissions.role === "SETOR" && !focusSector && active !== "Produção" && active !== "Lançamentos"
+      ? "ficha"
+      : tab;
+    setDrawerTab(resolvedTab);
+    setDrawerFocusSector(focusSector || permissions.lockedSector || undefined);
+    if (resolvedTab === "ficha" || insumosList.length === 0) {
+      syncSheetDependencies();
+    }
+  }
+
+  const visibleNavItems = useMemo(
+    () => NAV_ITEMS.filter(item => permissions.allowedNavItems.includes(item.name)),
+    [permissions.allowedNavItems]
+  );
+
+  const scopedMachines = useMemo(() => {
+    if (!permissions.lockedSector) return data.machines;
+    const target = permissions.lockedSector.toUpperCase().trim();
+    return data.machines.filter(m => m.setor.toUpperCase().trim() === target);
+  }, [data.machines, permissions.lockedSector]);
+
+  useEffect(() => {
+    const email = session?.user?.email;
+    if (!email || !hasLoadedOnce) return;
+    if (appliedInitialTabForRef.current !== email) {
+      appliedInitialTabForRef.current = email;
+      setActive(permissions.defaultNavItem);
+    } else if (permissions.allowedNavItems.length > 0 && !permissions.allowedNavItems.includes(active)) {
+      setActive(permissions.defaultNavItem);
+    }
+  }, [session?.user?.email, hasLoadedOnce, permissions.defaultNavItem, permissions.allowedNavItems, active]);
+
+  useEffect(() => {
+    if (registryKind === "acessos" && !permissions.canManageAccess) {
+      setRegistryKind("operadores");
+    }
+  }, [registryKind, permissions.canManageAccess]);
 
   useEffect(() => {
     if (data.records.length > 0) {
@@ -262,7 +475,11 @@ export default function App() {
               g !== "Finalizado" &&
               (pcpMachine === "Todas" || order.maquinaId === pcpMachine) &&
               (pcpCategory === "Todas" || inferredCategory(order) === pcpCategory))) &&
-        (active !== "Produção" || (g === "Em produção" && order.maquinaId && (machineFilter === "Todas" || order.maquinaId === machineFilter))) &&
+        (active !== "Produção" ||
+          (g === "Em produção" &&
+            order.maquinaId &&
+            (!permissions.lockedSector || scopedMachines.some(m => m.id === order.maquinaId)) &&
+            (machineFilter === "Todas" || order.maquinaId === machineFilter))) &&
         (filter === "Todos ativos" || filter === "Finalizados" || g === filter) &&
         (!term ||
           `${order.id} ${order.numeroPedido || ""} ${order.numeroOp || ""} ${order.cliente} ${order.descricaoItem}`
@@ -270,7 +487,7 @@ export default function App() {
             .includes(term))
       );
     });
-  }, [activeOrders, finishedOrders, active, filter, query, machineFilter, pcpView, pcpMachine, pcpCategory]);
+  }, [activeOrders, finishedOrders, active, filter, query, machineFilter, pcpView, pcpMachine, pcpCategory, permissions.lockedSector, scopedMachines]);
 
   const pcpQueue = useMemo(() => {
     return visible.slice().sort((a, b) => {
@@ -365,22 +582,7 @@ export default function App() {
   );
 
   function navigate(item: string) {
-    if (
-      ![
-        "Visão geral",
-        "Central de prazos",
-        "Lançamentos",
-        "Relatório diário",
-        "Painel mensal",
-        "Pedidos / OP",
-        "Programação PCP",
-        "Produção",
-        "Relatórios",
-        "Custos & Insumos",
-        "Cadastros",
-      ].includes(item)
-    )
-      return;
+    if (!permissions.allowedNavItems.includes(item)) return;
     setActive(item);
     setFilter("Todos ativos");
     setMachineFilter("Todas");
@@ -411,10 +613,10 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      await saveOrder(updated, source?.updated_at);
+      await saveOrder(updated, source?.updated_at || undefined);
+      upsertLocalRow(`pedido:${updated.id}`, updated);
       setSelected(null);
       setNotice(`OP ${order.numeroOp || order.numeroPedido || order.id} reprogramada com sucesso na máquina ${machine.name} (${machine.setor}).`);
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao salvar a programação.");
     } finally {
@@ -434,10 +636,10 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      await saveOrder(updated, source?.updated_at);
+      await saveOrder(updated, source?.updated_at || undefined);
+      upsertLocalRow(`pedido:${updated.id}`, updated);
       setSelected(null);
       setNotice(`OP ${order.numeroOp || order.numeroPedido || order.id} retornou para Aguardando Programação.`);
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Não foi possível retornar o pedido para Aguardando Programação.");
     } finally {
@@ -460,10 +662,13 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      await saveOrder({ ...order, ordemFila: positionB }, sourceA.updated_at);
-      await saveOrder({ ...other, ordemFila: positionA }, sourceB.updated_at);
+      const updatedA = { ...order, ordemFila: positionB };
+      const updatedB = { ...other, ordemFila: positionA };
+      await saveOrder(updatedA, sourceA.updated_at || undefined);
+      await saveOrder(updatedB, sourceB.updated_at || undefined);
+      upsertLocalRow(`pedido:${updatedA.id}`, updatedA);
+      upsertLocalRow(`pedido:${updatedB.id}`, updatedB);
       setNotice("Sequência da fila atualizada.");
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Não foi possível alterar a sequência.");
     } finally {
@@ -604,10 +809,31 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      const recId = await saveProduction(order, machine, input);
+      const payload: Production = {
+        ...input,
+        registradoPor: session?.user?.email || session?.user?.name || undefined,
+      };
+      const recId = await saveProduction(order, machine, payload);
+      const localRecord = {
+        id: recId,
+        idPedido: order.id,
+        maquinaId: machine.id,
+        dataPedido: order.data,
+        dataProducao: input.dataProducao,
+        turno: input.turno,
+        operador: input.operador,
+        qtdProduzido: input.qtdProduzido,
+        aparas: input.aparas || "",
+        picote: input.picote || "",
+        cliente: order.cliente,
+        descricaoItem: input.descricaoItem || order.descricaoItem,
+        quantidadePedido: order.quantidade,
+        material: order.material || "",
+        ...(payload.registradoPor ? { registradoPor: payload.registradoPor } : {}),
+      };
+      upsertLocalRow(`record:${input.dataProducao}:${recId}`, localRecord, new Date().toISOString());
       setSelected(null);
       setNotice(`Produção do pedido ${order.id} registrada com sucesso.`);
-      await refresh();
       return recId;
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao registrar a produção.");
@@ -624,19 +850,31 @@ export default function App() {
       if (cleanCliente && !data.clients.some(c => c.toLocaleLowerCase("pt-BR") === cleanCliente.toLocaleLowerCase("pt-BR"))) {
         const nextClients = [...data.clients, cleanCliente].sort((a, b) => a.localeCompare(b, "pt-BR"));
         const source = rows.find(r => r.key === "config:clientes");
-        tasks.push(saveRegistry("clientes", nextClients, source?.updated_at));
+        tasks.push(
+          saveRegistry("clientes", nextClients, source?.updated_at || undefined).then(() =>
+            upsertLocalRow("config:clientes", nextClients)
+          )
+        );
       }
       const cleanProd = produto?.trim();
       if (cleanProd && !data.products.some(p => p.toLocaleLowerCase("pt-BR") === cleanProd.toLocaleLowerCase("pt-BR"))) {
         const nextProds = [...data.products, cleanProd].sort((a, b) => a.localeCompare(b, "pt-BR"));
         const source = rows.find(r => r.key === "config:produtos");
-        tasks.push(saveRegistry("produtos", nextProds, source?.updated_at));
+        tasks.push(
+          saveRegistry("produtos", nextProds, source?.updated_at || undefined).then(() =>
+            upsertLocalRow("config:produtos", nextProds)
+          )
+        );
       }
       const cleanMat = material?.trim();
       if (cleanMat && !data.materials.some(m => m.toLocaleLowerCase("pt-BR") === cleanMat.toLocaleLowerCase("pt-BR"))) {
         const nextMats = [...data.materials, cleanMat].sort((a, b) => a.localeCompare(b, "pt-BR"));
         const source = rows.find(r => r.key === "config:materiais");
-        tasks.push(saveRegistry("materiais", nextMats, source?.updated_at));
+        tasks.push(
+          saveRegistry("materiais", nextMats, source?.updated_at || undefined).then(() =>
+            upsertLocalRow("config:materiais", nextMats)
+          )
+        );
       }
       if (tasks.length > 0) {
         await Promise.all(tasks);
@@ -651,10 +889,10 @@ export default function App() {
     setNotice("");
     try {
       const created = await createOrder(input);
+      upsertLocalRow(`pedido:${created.id}`, created);
       await syncOrderRegistries(input.cliente, input.descricaoItem, input.material);
       setNewOrderOpen(false);
       setNotice(`Pedido ${created.numeroPedido || created.id} cadastrado com sucesso.`);
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao cadastrar o pedido.");
     } finally {
@@ -668,14 +906,31 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      await saveOrder(order, source.updated_at);
+      await saveOrder(order, source.updated_at || undefined);
+      upsertLocalRow(`pedido:${order.id}`, order);
       await syncOrderRegistries(order.cliente, order.descricaoItem, order.material);
       setSelected(order);
       setEditing(false);
       setNotice(`Pedido ${order.numeroPedido || order.id} atualizado com sucesso.`);
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao atualizar o pedido.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveOrderTechnicalSheet(updatedOrder: Order) {
+    const source = rows.find(row => row.key === `pedido:${updatedOrder.id}`);
+    setSaving(true);
+    setNotice("");
+    try {
+      await saveOrder(updatedOrder, source?.updated_at || undefined);
+      upsertLocalRow(`pedido:${updatedOrder.id}`, updatedOrder);
+      setSelected(updatedOrder);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Erro ao salvar ficha técnica da OP.";
+      setNotice(msg);
+      throw e;
     } finally {
       setSaving(false);
     }
@@ -686,7 +941,7 @@ export default function App() {
     if (!source) return;
     const now = new Date().toISOString();
     const balance = orderBalance(order, data.records, data.machines);
-    const responsible = closure?.responsavel.trim() || "Ernade Silva";
+    const responsible = closure?.responsavel.trim() || session?.user?.name || session?.user?.email || "Operador";
     const event: StatusEvent = {
       acao: action === "finish" ? "FECHAMENTO" : "REABERTURA",
       data: now,
@@ -723,7 +978,8 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      await saveOrder(updated, source.updated_at);
+      await saveOrder(updated, source.updated_at || undefined);
+      upsertLocalRow(`pedido:${updated.id}`, updated);
       setSelected(null);
       setEditing(false);
       setNotice(
@@ -731,7 +987,6 @@ export default function App() {
           ? `OP ${order.numeroOp || order.numeroPedido || order.id} concluída e enviada ao histórico.`
           : `OP ${order.numeroOp || order.numeroPedido || order.id} reaberta e enviada para Programação PCP.`
       );
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao alterar o status da OP.");
     } finally {
@@ -744,9 +999,12 @@ export default function App() {
     setNotice("");
     try {
       await updateProduction(record);
+      if (record._key) {
+        const { _key, _updatedAt, ...stored } = record;
+        upsertLocalRow(_key, stored, new Date().toISOString());
+      }
       setSelectedRecord(null);
       setNotice("Produção atualizada com sucesso.");
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao atualizar o apontamento.");
     } finally {
@@ -764,9 +1022,9 @@ export default function App() {
     setNotice("");
     try {
       await deleteProduction(record);
+      removeLocalRow(record._key || `record:${record.dataProducao}:${record.id}`);
       setSelectedRecord(null);
       setNotice(`Apontamento de ${record.qtdProduzido} kg da ${opLabel} excluído com sucesso.`);
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao excluir o apontamento.");
     } finally {
@@ -788,9 +1046,9 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      await saveRegistry(kind, updated, source?.updated_at);
+      await saveRegistry(kind, updated, source?.updated_at || undefined);
+      upsertLocalRow(`config:${kind}`, updated);
       setNotice(previousValue === null ? "Cadastro adicionado com sucesso." : "Cadastro atualizado com sucesso.");
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao atualizar o cadastro.");
     } finally {
@@ -806,18 +1064,107 @@ export default function App() {
     setSaving(true);
     setNotice("");
     try {
-      await saveMachine(previousId, machineData, data.machines, machineSource?.updated_at);
+      const updatedMachines = await saveMachine(previousId, machineData, data.machines, machineSource?.updated_at || undefined);
+      upsertLocalRow("config:maquinas", updatedMachines);
       setNotice(
         previousId === null
           ? `Máquina "${machineData.name}" cadastrada com sucesso.`
           : `Máquina "${machineData.name}" atualizada com sucesso.`
       );
-      await refresh();
     } catch (e) {
       setNotice(e instanceof Error ? e.message : "Erro ao salvar máquina.");
     } finally {
       setSaving(false);
     }
+  }
+
+  async function updateAccessProfiles(profiles: UserAccessProfile[]) {
+    if (!permissions.canManageAccess) {
+      setNotice("Apenas administradores podem gerenciar perfis de acesso.");
+      return;
+    }
+    const source = rows.find(r => r.key === ACCESS_STORAGE_KEY);
+    setSaving(true);
+    setNotice("");
+    try {
+      await saveAccessProfiles(profiles, source?.updated_at || undefined);
+      upsertLocalRow(ACCESS_STORAGE_KEY, profiles, new Date().toISOString());
+      setNotice("Acessos & Setores atualizados com sucesso.");
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : "Erro ao salvar acessos.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (authLoading) {
+    return (
+      <main className="h-screen w-screen bg-[radial-gradient(circle_at_82%_48%,#0746b8_0%,#032774_42%,#00164d_100%)] flex flex-col items-center justify-center p-4 text-slate-200">
+        <div className="flex items-center gap-4 mb-3">
+          <span className="w-12 h-12 rounded-2xl bg-[linear-gradient(145deg,#1685ff_0%,#0047e0_100%)] text-white font-extrabold text-xl flex items-center justify-center shadow-[0_12px_30px_rgba(0,95,255,0.45)]">
+            FP
+          </span>
+          <span aria-hidden="true" className="w-[1.5px] h-10 bg-white/75 rounded-full" />
+          <div>
+            <strong className="block text-2xl font-extrabold text-white tracking-[0.02em] leading-none">
+              FORPACK
+            </strong>
+            <small className="block text-[11px] font-bold tracking-[0.22em] text-[#4ea3ff] mt-1">
+              GESTÃO INDUSTRIAL
+            </small>
+          </div>
+        </div>
+        <p className="text-xs font-medium text-blue-100/80">Verificando sessão...</p>
+      </main>
+    );
+  }
+
+  if (!session) {
+    return <LoginScreen onLoginSuccess={setSession} />;
+  }
+
+  if (hasLoadedOnce && permissions.blocked) {
+    return (
+      <main className="h-screen w-screen bg-[#06142f] bg-[radial-gradient(ellipse_at_15%_45%,#0753a8_0%,transparent_42%),radial-gradient(ellipse_at_90%_10%,#0649a9_0%,transparent_38%),linear-gradient(120deg,#07162e,#03102a_60%,#071d49)] flex items-center justify-center p-5">
+        <section className="w-full max-w-[500px] bg-white rounded-2xl shadow-2xl border-t-4 border-t-amber-500 p-8 text-center space-y-4">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center">
+            <ShieldAlert size={28} />
+          </div>
+          <h1 className="text-xl font-extrabold text-slate-900">
+            {permissions.unregistered ? "Acesso aguardando vinculação" : "Acesso desativado"}
+          </h1>
+          <p className="text-sm text-slate-600 leading-relaxed">
+            {permissions.unregistered ? (
+              <>
+                O usuário <strong>{session.user.email}</strong> está autenticado, mas ainda não foi vinculado a nenhum setor em{" "}
+                <strong>Cadastros → Acessos &amp; Setores</strong>. Peça ao supervisor para liberar o acesso.
+              </>
+            ) : (
+              <>
+                O acesso para <strong>{session.user.email}</strong> está temporariamente desativado pela administração.
+              </>
+            )}
+          </p>
+          <div className="pt-2 flex items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => void refresh()}
+              className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-bold text-sm cursor-pointer transition"
+            >
+              Verificar novamente
+            </button>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-sm cursor-pointer inline-flex items-center gap-2 transition"
+            >
+              <LogOut size={15} />
+              <span>Sair</span>
+            </button>
+          </div>
+        </section>
+      </main>
+    );
   }
 
   return (
@@ -831,7 +1178,7 @@ export default function App() {
           </div>
         </div>
         <nav>
-          {NAV_ITEMS.map(item => {
+          {visibleNavItems.map(item => {
             const Icon = item.icon;
             return (
               <button
@@ -864,33 +1211,30 @@ export default function App() {
             Operação <span>/</span> {active}
           </div>
           <div className="sync">
-            <a
-              href="/arquivos-atualizados-extrusao.zip"
-              download="arquivos-atualizados-extrusao.zip"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition cursor-pointer"
-              style={{ textDecoration: "none" }}
-              title="Baixar pacote .zip com todas as atualizações recentes de código para produção"
-            >
-              <Download size={14} />
-              <span>Baixar Atualização (.ZIP)</span>
-            </a>
             <button className="secondary" onClick={refresh} disabled={loading}>
               <RotateCw size={13} className={loading ? "spin" : ""} style={{ marginRight: 6 }} />
               {loading ? "Sincronizando" : "Atualizar dados"}
             </button>
-            <span className="avatar">ES</span>
+            <span className="avatar">{getDisplayInitials(session.user)}</span>
             <div>
-              <strong>Ernade Silva</strong>
-              <small>Supervisor de produção</small>
+              <strong>{session.user.name || session.user.email}</strong>
+              <small>{permissions.roleLabel} · {session.user.email}</small>
             </div>
+            <button
+              type="button"
+              onClick={() => void signOut()}
+              className="secondary inline-flex items-center gap-1.5"
+              title="Encerrar sessão neste terminal"
+            >
+              <LogOut size={14} />
+              <span>Sair</span>
+            </button>
           </div>
         </header>
 
         <div className="workspace">
           {notice && (
-            <div className={`notice ${/^(Pedido|Produção|OP|Sequência)/.test(notice) ? "success" : "failure"}`}>
+            <div className={`notice ${/^(Pedido|Produção|OP|Ficha|Formulação|Sequência|Cadastro|Máquina|Acessos|Nova revisão)/.test(notice) ? "success" : "failure"}`}>
               <span>{notice}</span>
               <button onClick={() => setNotice("")}>×</button>
             </div>
@@ -961,7 +1305,7 @@ export default function App() {
           {active === "Visão geral" ? (
             <MonthlyDashboard records={monthlyRecords} machines={data.machines} month={dashboardMonth} onMonth={setDashboardMonth} />
           ) : active === "Central de prazos" ? (
-            <DeadlineCenter orders={activeOrders} records={data.records} machines={data.machines} onOpen={order => setSelected(order)} />
+            <DeadlineCenter orders={activeOrders} records={data.records} machines={data.machines} onOpen={order => openOrderDrawer(order, "resumo")} />
           ) : active === "Lançamentos" ? (
             <DailyLaunches
               records={launchRecords}
@@ -971,19 +1315,21 @@ export default function App() {
               operators={data.operators}
               paletes={data.paletes || []}
               totals={data.totals}
+              lockedSector={permissions.lockedSector}
               onSavePalete={async (palete) => {
-                await savePalete(palete);
-                await refresh();
+                const existing = rows.find(r => r.key === `palete:${palete.id}`);
+                await savePalete(palete, existing?.updated_at || undefined);
+                upsertLocalRow(`palete:${palete.id}`, palete);
               }}
               onDeletePalete={async (paleteId) => {
                 await deletePalete(paleteId);
-                await refresh();
+                removeLocalRow(`palete:${paleteId}`);
               }}
               selectedDate={launchDate}
               selectedMachine={launchMachine}
               onDate={setLaunchDate}
               onMachine={setLaunchMachine}
-              onOpen={order => setSelected(order)}
+              onOpen={(order, focusSector) => openOrderDrawer(order, focusSector ? "ficha" : "resumo", focusSector)}
               onEditRecord={setSelectedRecord}
               onRefresh={refresh}
               onRegisterProduction={registerProduction}
@@ -991,7 +1337,7 @@ export default function App() {
           ) : active === "Relatório diário" ? (
             <DailySectorReport
               records={dailyReportRecords}
-              machines={data.machines}
+              machines={scopedMachines}
               selectedDate={dailyReportDate}
               onDate={setDailyReportDate}
             />
@@ -1025,20 +1371,24 @@ export default function App() {
             )
           )}
 
-          {active === "Custos & Insumos" ? (
+          {active === "Custos & Insumos" && permissions.canViewCosts ? (
             <CostAndSuppliesView />
-          ) : active === "Cadastros" ? (
+          ) : active === "Cadastros" && permissions.canManageRegistries ? (
             <RegistryPanel
               kind={registryKind}
               onKind={setRegistryKind}
-              values={data.registries[registryKind] || []}
+              values={registryKind !== "acessos" ? data.registries[registryKind] || [] : []}
               registries={data.registries}
               machines={data.machines}
+              accessProfiles={data.accessProfiles}
+              canManageAccess={permissions.canManageAccess}
+              currentUserEmail={session.user.email}
               query={query}
               onQuery={setQuery}
               saving={saving}
               onSave={updateRegistry}
               onSaveMachine={updateMachine}
+              onSaveAccessProfiles={updateAccessProfiles}
             />
           ) : (
             !["Visão geral", "Central de prazos", "Lançamentos", "Relatório diário", "Painel mensal", "Custos & Insumos"].includes(active) && (
@@ -1155,8 +1505,10 @@ export default function App() {
                     <label className="machine-filter">
                       <span>Máquina</span>
                       <select value={machineFilter} onChange={event => setMachineFilter(event.target.value)}>
-                        <option value="Todas">Todas as máquinas</option>
-                        {data.machines.map(machine => (
+                        <option value="Todas">
+                          {permissions.lockedSector ? `Todas (${permissions.lockedSector})` : "Todas as máquinas"}
+                        </option>
+                        {scopedMachines.map(machine => (
                           <option key={machine.id} value={machine.id}>
                             {machine.name} · {machine.setor}
                           </option>
@@ -1223,7 +1575,7 @@ export default function App() {
                     orders={data.orders}
                     machines={data.machines}
                     onEdit={setSelectedRecord}
-                    onDelete={deleteProductionRecord}
+                    onDelete={permissions.canDeleteProduction ? deleteProductionRecord : undefined}
                   />
                 ) : active === "Programação PCP" && pcpView === "Programadas" ? (
                   <>
@@ -1236,7 +1588,7 @@ export default function App() {
                       sortMode={pcpSort}
                       saving={saving}
                       onMove={movePcpOrder}
-                      onOpen={setSelected}
+                      onOpen={order => openOrderDrawer(order, "resumo")}
                     />
                   </>
                 ) : (
@@ -1256,7 +1608,7 @@ export default function App() {
                         </thead>
                         <tbody>
                           {visible.map(order => (
-                            <OrderRow key={order.id} order={order} totals={data.totals.get(order.id) || {}} onOpen={() => setSelected(order)} />
+                            <OrderRow key={order.id} order={order} totals={data.totals.get(order.id) || {}} onOpen={() => openOrderDrawer(order, "resumo")} />
                           ))}
                         </tbody>
                       </table>
@@ -1299,7 +1651,10 @@ export default function App() {
 
       {selected && (
         <div className="modal-backdrop" onMouseDown={() => !saving && setSelected(null)}>
-          <article className="drawer order-drawer" onMouseDown={e => e.stopPropagation()}>
+          <article
+            className={`drawer order-drawer ${drawerTab === "ficha" ? "wide" : ""}`}
+            onMouseDown={e => e.stopPropagation()}
+          >
             <button
               className="close"
               onClick={() => {
@@ -1309,7 +1664,10 @@ export default function App() {
             >
               ×
             </button>
-            <p className="eyebrow">PEDIDO {selected.numeroPedido || selected.id}</p>
+            <p className="eyebrow">
+              PEDIDO {selected.numeroPedido || selected.id}
+              {selected.statusEmissao === "EMITIDA" ? ` · EMITIDA REV. ${selected.revisaoAtual || "A"}` : ""}
+            </p>
             <h2>{selected.numeroOp ? `OP ${selected.numeroOp}` : "OP não emitida"}</h2>
             <div className="drawer-client">
               <strong>{selected.cliente}</strong>
@@ -1334,68 +1692,124 @@ export default function App() {
               </div>
             </div>
 
-            {active === "Programação PCP" && selected.maquinaId && (
-              <div className="current-programming">
-                <span>Programação atual</span>
-                <strong>{data.machines.find(machine => machine.id === selected.maquinaId)?.name || selected.maquinaId}</strong>
-                <small>{data.machines.find(machine => machine.id === selected.maquinaId)?.setor || "Setor não identificado"}</small>
+            {!editing && (
+              <div className="flex items-center gap-2 p-1 rounded-xl bg-slate-100 border border-slate-200">
+                {(permissions.role !== "SETOR" || active === "Produção" || active === "Lançamentos") && (
+                  <button
+                    type="button"
+                    onClick={() => setDrawerTab("resumo")}
+                    className={`flex-1 py-2 px-3 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      drawerTab === "resumo"
+                        ? "bg-white text-slate-900 shadow-xs border border-slate-200"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {permissions.role === "SETOR" ? "Apontamento de Produção" : "Resumo & Operação"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerTab("ficha");
+                    syncSheetDependencies();
+                  }}
+                  className={`flex-1 py-2 px-3 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    drawerTab === "ficha"
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  {permissions.role === "SETOR" ? "Ficha Técnica do Setor & Impressão" : "Ficha Técnica por Setor & Impressão"}
+                </button>
               </div>
             )}
 
-            <section className="drawer-sectors">
-              <h3>Quantidade produzida por setor</h3>
-              <div className="sector-list">
-                {["EXTRUSÃO", "IMPRESSÃO", "LAMINAÇÃO", "REBOBINADEIRA", "CORTE"].map(sector => {
-                  const value = getOrderSectorTotal(selected, sector, data.totals, data.records, data.machines);
-                  return (
-                    <div key={sector}>
-                      <span>{sector}</span>
-                      <strong className={value ? "has-value" : ""}>{value ? kg(value) : "—"}</strong>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
-            {editing ? (
-              <EditOrderForm
+            {drawerTab === "ficha" && !editing ? (
+              <OpTechnicalSheetPanel
                 order={selected}
-                clients={data.clients}
-                products={data.products}
-                materials={data.materials}
-                saving={saving}
-                onSave={updateOrder}
-                onCancel={() => setEditing(false)}
-              />
-            ) : active === "Programação PCP" ? (
-              <ProgrammingForm
-                order={selected}
+                allOrders={data.orders}
                 machines={data.machines}
+                fichasBom={fichasBom}
+                insumos={insumosList}
+                permissions={permissions}
+                userDisplayName={session.user.name || session.user.email}
+                focusSector={drawerFocusSector}
                 saving={saving}
-                onSave={programOrder}
-                onReturnToWaiting={returnOrderToWaiting}
-              />
-            ) : active === "Produção" || active === "Lançamentos" ? (
-              <ProductionForm
-                order={selected}
-                machine={data.machines.find(machine => machine.id === selected.maquinaId)}
-                records={data.records.filter(record => record.idPedido === selected.id && record.maquinaId === selected.maquinaId)}
-                operators={data.operators}
-                saving={saving}
-                onSave={registerProduction}
-                onEditRecord={setSelectedRecord}
+                onSaveOrder={saveOrderTechnicalSheet}
+                onShowNotice={(msg, isErr) => {
+                  if (isErr) {
+                    setNotice(msg);
+                  } else {
+                    setNotice(msg);
+                  }
+                }}
               />
             ) : (
-              <OrderManagement
-                order={selected}
-                records={data.records}
-                machines={data.machines}
-                saving={saving}
-                onEdit={() => setEditing(true)}
-                onFinish={closure => changeOrderState(selected, "finish", closure)}
-                onReopen={closure => changeOrderState(selected, "reopen", closure)}
-                onOpenTechnicalClosure={order => setTechnicalClosureOrder(order)}
-              />
+              <>
+                {active === "Programação PCP" && selected.maquinaId && (
+                  <div className="current-programming">
+                    <span>Programação atual</span>
+                    <strong>{data.machines.find(machine => machine.id === selected.maquinaId)?.name || selected.maquinaId}</strong>
+                    <small>{data.machines.find(machine => machine.id === selected.maquinaId)?.setor || "Setor não identificado"}</small>
+                  </div>
+                )}
+
+                <section className="drawer-sectors">
+                  <h3>Quantidade produzida por setor</h3>
+                  <div className="sector-list">
+                    {["EXTRUSÃO", "IMPRESSÃO", "LAMINAÇÃO", "REBOBINADEIRA", "CORTE"].map(sector => {
+                      const value = getOrderSectorTotal(selected, sector, data.totals, data.records, data.machines);
+                      return (
+                        <div key={sector}>
+                          <span>{sector}</span>
+                          <strong className={value ? "has-value" : ""}>{value ? kg(value) : "—"}</strong>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+
+                {editing && permissions.role !== "SETOR" ? (
+                  <EditOrderForm
+                    order={selected}
+                    clients={data.clients}
+                    products={data.products}
+                    materials={data.materials}
+                    saving={saving}
+                    onSave={updateOrder}
+                    onCancel={() => setEditing(false)}
+                  />
+                ) : active === "Programação PCP" && permissions.role !== "SETOR" ? (
+                  <ProgrammingForm
+                    order={selected}
+                    machines={data.machines}
+                    saving={saving}
+                    onSave={programOrder}
+                    onReturnToWaiting={returnOrderToWaiting}
+                  />
+                ) : active === "Produção" || active === "Lançamentos" ? (
+                  <ProductionForm
+                    order={selected}
+                    machine={data.machines.find(machine => machine.id === selected.maquinaId)}
+                    records={data.records.filter(record => record.idPedido === selected.id && record.maquinaId === selected.maquinaId)}
+                    operators={data.operators}
+                    saving={saving}
+                    onSave={registerProduction}
+                    onEditRecord={permissions.role !== "SETOR" ? setSelectedRecord : undefined}
+                  />
+                ) : permissions.role !== "SETOR" ? (
+                  <OrderManagement
+                    order={selected}
+                    records={data.records}
+                    machines={data.machines}
+                    saving={saving}
+                    onEdit={() => setEditing(true)}
+                    onFinish={closure => changeOrderState(selected, "finish", closure)}
+                    onReopen={closure => changeOrderState(selected, "reopen", closure)}
+                    onOpenTechnicalClosure={order => setTechnicalClosureOrder(order)}
+                  />
+                ) : null}
+              </>
             )}
           </article>
         </div>
@@ -1437,7 +1851,7 @@ export default function App() {
               machines={data.machines}
               saving={saving}
               onSave={editProduction}
-              onDelete={deleteProductionRecord}
+              onDelete={permissions.canDeleteProduction ? deleteProductionRecord : undefined}
               onCancel={() => setSelectedRecord(null)}
             />
           </article>
@@ -1457,7 +1871,7 @@ export default function App() {
           updatedAtSource={rows.find(row => row.key === `pedido:${technicalClosureOrder.id}`)?.updated_at}
           onClose={() => setTechnicalClosureOrder(null)}
           onCompleted={updatedOrder => {
-            refresh();
+            upsertLocalRow(`pedido:${updatedOrder.id}`, updatedOrder);
             setSelected(updatedOrder);
             setTechnicalClosureOrder(updatedOrder);
           }}
