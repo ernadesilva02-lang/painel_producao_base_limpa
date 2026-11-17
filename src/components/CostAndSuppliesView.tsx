@@ -266,10 +266,11 @@ export function CostAndSuppliesView() {
 
   const filteredInsumos = insumos.filter(i => {
     const matchCat = categoryFilter === "TODAS" || i.categoria === categoryFilter;
+    const q = insumoQuery.trim().toLowerCase();
     const matchQ =
-      !insumoQuery ||
-      i.nome.toLowerCase().includes(insumoQuery.toLowerCase()) ||
-      (i.codigo && i.codigo.toLowerCase().includes(insumoQuery.toLowerCase()));
+      !q ||
+      String(i.nome ?? "").toLowerCase().includes(q) ||
+      String(i.codigo ?? "").toLowerCase().includes(q);
     return matchCat && matchQ;
   });
 

@@ -174,16 +174,18 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
   const opMap = useMemo(() => {
     const map = new Map<string, { cliente: string; descricao_item: string; material: string }>();
     activeOps.forEach(op => {
+      const opIdStr = String(op.id ?? "").trim();
+      if (!opIdStr) return;
       const info = {
-        cliente: op.cliente,
-        descricao_item: op.descricao_item,
-        material: op.material,
+        cliente: String(op.cliente ?? ""),
+        descricao_item: String(op.descricao_item ?? ""),
+        material: String(op.material ?? ""),
       };
-      map.set(op.id, info);
-      if (op.id.startsWith("PED-")) {
-        map.set(op.id.replace(/^PED-/, ""), info);
+      map.set(opIdStr, info);
+      if (opIdStr.startsWith("PED-")) {
+        map.set(opIdStr.replace(/^PED-/, ""), info);
       } else {
-        map.set(`PED-${op.id}`, info);
+        map.set(`PED-${opIdStr}`, info);
       }
     });
     return map;
@@ -191,20 +193,21 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
 
   // Filtragem
   const filteredBobinas = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return bobinas.filter(b => {
       // Status
       if (statusFilter !== "TODOS" && b.status !== statusFilter) return false;
       // Setor
       if (setorFilter !== "TODOS" && b.setor_origem !== setorFilter && b.setor_destino !== setorFilter) return false;
       // Search
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const opInfo = opMap.get(b.op_id);
-        const matchNum = b.numero_bobina.toLowerCase().includes(q);
-        const matchOp = b.op_id.toLowerCase().includes(q);
-        const matchOperador = (b.operador || "").toLowerCase().includes(q);
-        const matchCliente = (opInfo?.cliente || "").toLowerCase().includes(q);
-        const matchItem = (opInfo?.descricao_item || "").toLowerCase().includes(q);
+      if (q) {
+        const opIdStr = String(b.op_id ?? "");
+        const opInfo = opIdStr ? opMap.get(opIdStr) : undefined;
+        const matchNum = String(b.numero_bobina ?? "").toLowerCase().includes(q);
+        const matchOp = opIdStr.toLowerCase().includes(q);
+        const matchOperador = String(b.operador ?? "").toLowerCase().includes(q);
+        const matchCliente = String(opInfo?.cliente ?? "").toLowerCase().includes(q);
+        const matchItem = String(opInfo?.descricao_item ?? "").toLowerCase().includes(q);
         return matchNum || matchOp || matchOperador || matchCliente || matchItem;
       }
       return true;
@@ -586,8 +589,9 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredBobinas.map(bobina => {
-                  const opInfo = opMap.get(bobina.op_id);
+                {filteredBobinas.map((bobina, idx) => {
+                  const opIdStr = String(bobina.op_id ?? "");
+                  const opInfo = opIdStr ? opMap.get(opIdStr) : undefined;
 
                   // Cor do status
                   const statusColors: Record<StatusBobina, { bg: string; text: string; border: string }> = {
@@ -599,14 +603,14 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
                   const currStatus = statusColors[bobina.status] || statusColors.DISPONIVEL;
 
                   return (
-                    <tr key={bobina.id} className="hover:bg-slate-50/80 transition-colors">
+                    <tr key={bobina.id || bobina.numero_bobina || idx} className="hover:bg-slate-50/80 transition-colors">
                       {/* Identificação */}
                       <td className="px-4 py-3">
                         <div className="font-mono font-bold text-slate-800 flex items-center gap-1.5">
                           <Barcode className="w-4 h-4 text-slate-400" />
-                          {bobina.numero_bobina}
+                          {bobina.numero_bobina || "—"}
                         </div>
-                        <span className="text-[10px] text-slate-400">ID: {bobina.id.slice(0, 8)}...</span>
+                        <span className="text-[10px] text-slate-400">ID: {String(bobina.id ?? "").slice(0, 8)}...</span>
                       </td>
 
                       {/* OP / Cliente */}
