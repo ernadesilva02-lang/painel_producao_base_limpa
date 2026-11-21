@@ -2,7 +2,11 @@ import {
   BaixaInsumoMultipla,
   FichaTecnica,
   Insumo,
+  Machine,
   OpCorteExtrusaoTipo,
+  OpExtrusaoCamadaConfig,
+  OpExtrusaoCamadaId,
+  OpExtrusoraPerfilId,
   OpFichaExtrusao,
   OpFichaSetores,
   OpFormulacaoItem,
@@ -23,6 +27,123 @@ export const CORTE_EXTRUSAO_LABELS: Record<OpCorteExtrusaoTipo, string> = {
   GILETE: "Gilete",
   NENHUM: "Sem corte / Tubular",
 };
+
+export interface ExtrusoraPerfilSpec {
+  id: OpExtrusoraPerfilId;
+  nome: string;
+  rotuloCurto: string;
+  camadas: OpExtrusaoCamadaConfig[];
+}
+
+export const EXTRUSORA_PERFIS: Record<OpExtrusoraPerfilId, ExtrusoraPerfilSpec> = {
+  EF1: {
+    id: "EF1",
+    nome: "EF1 — HGR COEX (3 Camadas ABC)",
+    rotuloCurto: "EF1 · COEX 3 Camadas (25% / 50% / 25%)",
+    camadas: [
+      { id: "A", nome: "Camada A", proporcaoPct: 25 },
+      { id: "B", nome: "Camada B", proporcaoPct: 50 },
+      { id: "C", nome: "Camada C", proporcaoPct: 25 },
+    ],
+  },
+  EF2: {
+    id: "EF2",
+    nome: "EF2 — FERRETI 1000 (Monocamada)",
+    rotuloCurto: "EF2 · Monocamada (100%)",
+    camadas: [{ id: "UNICA", nome: "Camada Única", proporcaoPct: 100 }],
+  },
+  EF3: {
+    id: "EF3",
+    nome: "EF3 — HGR COEX (2 Camadas AB)",
+    rotuloCurto: "EF3 · COEX 2 Camadas (50% / 50%)",
+    camadas: [
+      { id: "A", nome: "Camada A", proporcaoPct: 50 },
+      { id: "B", nome: "Camada B", proporcaoPct: 50 },
+    ],
+  },
+};
+
+export function detectExtrusoraPerfilFromMachine(machine?: Machine | null): OpExtrusoraPerfilId {
+  const name = (machine?.name || "").toUpperCase();
+  if (name.includes("EF1") || name.includes("3 CAMADA")) return "EF1";
+  if (name.includes("EF3") || name.includes("2 CAMADA")) return "EF3";
+  return "EF2";
+}
+
+export function getEffectiveCamadasConfig(
+  ext?: Pick<OpFichaExtrusao, "maquinaExtrusao" | "camadasConfig" | "formulacao"> | null
+): OpExtrusaoCamadaConfig[] {
+  if (ext?.camadasConfig && ext.camadasConfig.length > 0) {
+    return ext.camadasConfig;
+  }
+  const perfil = ext?.maquinaExtrusao || "EF2";
+  return EXTRUSORA_PERFIS[perfil].camadas.map(c => ({ ...c }));
+}
+
+export function recomputeFormulacaoWithLayers(
+  formulacao: OpFormulacaoItem[],
+  camadasConfig: OpExtrusaoCamadaConfig[]
+): OpFormulacaoItem[] {
+  const validLayerIds = new Set(camadasConfig.map(c => c.id));
+  const fallbackLayer = camadasConfig[0] || { id: "UNICA" as OpExtrusaoCamadaId, nome: "Camada Única", proporcaoPct: 100 };
+
+  return formulacao.map(item => {
+    const layerId: OpExtrusaoCamadaId =
+      item.camada && validLayerIds.has(item.camada) ? item.camada : fallbackLayer.id;
+    const layerCfg = camadasConfig.find(c => c.id === layerId) || fallbackLayer;
+    const pctNaCamada =
+      item.percentualNaCamada !== undefined
+        ? Number(item.percentualNaCamada) || 0
+        : layerCfg.proporcaoPct > 0 && item.camada
+        ? Math.round(((Number(item.percentual) || 0) / layerCfg.proporcaoPct) * 100 * 100) / 100
+        : Number(item.percentual) || 0;
+    const globalPct = Math.round(((layerCfg.proporcaoPct * pctNaCamada) / 100) * 1000) / 1000;
+
+    return {
+      ...item,
+      camada: layerId,
+      percentualNaCamada: Math.round(pctNaCamada * 100) / 100,
+      percentual: globalPct,
+    };
+  });
+}
+
+export function applyExtrusoraPerfil(
+  ext: OpFichaExtrusao,
+  nextPerfil: OpExtrusoraPerfilId
+): OpFichaExtrusao {
+  const nextCamadas = EXTRUSORA_PERFIS[nextPerfil].camadas.map(c => ({ ...c }));
+  const validIds = new Set(nextCamadas.map(c => c.id));
+  const rawFormula = ext.formulacao || [];
+
+  const mapped: OpFormulacaoItem[] = rawFormula.map(item => {
+    let targetLayer: OpExtrusaoCamadaId = nextCamadas[0].id;
+    if (nextPerfil === "EF2") {
+      targetLayer = "UNICA";
+    } else if (item.camada && validIds.has(item.camada)) {
+      targetLayer = item.camada;
+    } else if (item.camada === "C" && nextPerfil === "EF3") {
+      targetLayer = "A";
+    } else if (item.camada === "UNICA" || !item.camada) {
+      targetLayer = "A";
+    }
+    const pctNaCamada =
+      item.percentualNaCamada !== undefined ? Number(item.percentualNaCamada) || 0 : Number(item.percentual) || 0;
+    return {
+      ...item,
+      camada: targetLayer,
+      percentualNaCamada: pctNaCamada,
+    };
+  });
+
+  // Se vier de monocamada (UNICA -> COEX), replica na(s) outra(s) camada(s) vazia(s) se desejar? Não: mantém limpo ou preserva na Camada A para o PCP completar B/C sem inventar resina.
+  return {
+    ...ext,
+    maquinaExtrusao: nextPerfil,
+    camadasConfig: nextCamadas,
+    formulacao: recomputeFormulacaoWithLayers(mapped, nextCamadas),
+  };
+}
 
 export function getDefaultRotaByCategory(cat?: ProductCategory): Sector[] {
   switch (cat) {
@@ -173,6 +294,25 @@ export function getFormulacaoSumPct(formulacao: OpFormulacaoItem[] = []): number
   return Math.round(sum * 100) / 100;
 }
 
+export function getLayerFormulacaoSumPct(
+  formulacao: OpFormulacaoItem[] = [],
+  camadaId: OpExtrusaoCamadaId,
+  camadasConfig: OpExtrusaoCamadaConfig[]
+): number {
+  const layerCfg = camadasConfig.find(c => c.id === camadaId);
+  const items = formulacao.filter(item => (item.camada || camadasConfig[0]?.id || "UNICA") === camadaId);
+  const sum = items.reduce((acc, item) => {
+    if (item.percentualNaCamada !== undefined) {
+      return acc + (Number(item.percentualNaCamada) || 0);
+    }
+    if (layerCfg && layerCfg.proporcaoPct > 0 && item.camada) {
+      return acc + ((Number(item.percentual) || 0) / layerCfg.proporcaoPct) * 100;
+    }
+    return acc + (Number(item.percentual) || 0);
+  }, 0);
+  return Math.round(sum * 100) / 100;
+}
+
 export function validateExtrusaoForEmission(order: Order): {
   valid: boolean;
   errors: string[];
@@ -189,11 +329,37 @@ export function validateExtrusaoForEmission(order: Order): {
     errors.push("Preencha a ficha técnica de Extrusão.");
     return { valid: false, errors, sumPct: 0 };
   }
+
+  const hasLayers = Boolean(ext.camadasConfig && ext.camadasConfig.length > 1) ||
+    ext.maquinaExtrusao === "EF1" ||
+    ext.maquinaExtrusao === "EF3";
+
   if (!ext.formulacao || ext.formulacao.length === 0) {
     errors.push("Adicione ao menos 1 insumo na formulação da Extrusão.");
+  } else if (hasLayers) {
+    const camadas = getEffectiveCamadasConfig(ext);
+    const totalCamadasPct = Math.round(camadas.reduce((acc, c) => acc + (Number(c.proporcaoPct) || 0), 0) * 100) / 100;
+    if (Math.abs(totalCamadasPct - 100) > 0.05) {
+      errors.push(`As proporções das camadas somam ${totalCamadasPct.toFixed(1)}% (precisam fechar em 100,0%).`);
+    }
+    for (const c of camadas) {
+      if ((Number(c.proporcaoPct) || 0) <= 0) continue;
+      const layerItems = (ext.formulacao || []).filter(
+        item => (item.camada || camadas[0]?.id || "UNICA") === c.id
+      );
+      if (layerItems.length === 0) {
+        errors.push(`Adicione ao menos 1 resina na ${c.nome}.`);
+      } else {
+        const layerSum = getLayerFormulacaoSumPct(ext.formulacao || [], c.id, camadas);
+        if (Math.abs(layerSum - 100) > 0.1) {
+          errors.push(`A ${c.nome} soma ${layerSum.toFixed(1)}% (precisa fechar em 100,0%).`);
+        }
+      }
+    }
   } else if (Math.abs(sumPct - 100) > 0.05) {
     errors.push(`A formulação soma ${sumPct.toFixed(1)}% (precisa fechar em 100,0%).`);
   }
+
   if (!ext.espessuraMicras || Number(ext.espessuraMicras) <= 0) {
     errors.push("Informe a espessura em micras (µm).");
   }

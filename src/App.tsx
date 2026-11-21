@@ -1372,7 +1372,7 @@ export default function App() {
           )}
 
           {active === "Custos & Insumos" && permissions.canViewCosts ? (
-            <CostAndSuppliesView />
+            <CostAndSuppliesView orders={data.orders} records={data.records} machines={data.machines} />
           ) : active === "Cadastros" && permissions.canManageRegistries ? (
             <RegistryPanel
               kind={registryKind}

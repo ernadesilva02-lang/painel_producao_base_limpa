@@ -18,6 +18,9 @@ import {
   Insumo,
   Machine,
   OpCorteExtrusaoTipo,
+  OpExtrusaoCamadaConfig,
+  OpExtrusaoCamadaId,
+  OpExtrusoraPerfilId,
   OpFichaExtrusao,
   OpFichaSetores,
   OpFormulacaoItem,
@@ -30,17 +33,26 @@ import {
 import { ResolvedPermissions } from "../services/accessControl";
 import {
   CORTE_EXTRUSAO_LABELS,
+  EXTRUSORA_PERFIS,
   TRATAMENTO_LABELS,
+  applyExtrusoraPerfil,
   buildExtrusaoFromBom,
   calculateBatchWeightsKg,
   createInitialFichaSetores,
+  detectExtrusoraPerfilFromMachine,
   findPreviousOrderWithSheet,
   getDefaultRotaByCategory,
+  getEffectiveCamadasConfig,
   getFormulacaoSumPct,
+  getLayerFormulacaoSumPct,
   getNextRevisionCode,
+  recomputeFormulacaoWithLayers,
   validateExtrusaoForEmission,
 } from "../services/opTechnicalSheetService";
 import { printOpTechnicalSheets } from "../services/opPrintService";
+import { PackagingTechnicalDrawing } from "./PackagingTechnicalDrawing";
+import { ExtrusaoTechnicalDrawing } from "./ExtrusaoTechnicalDrawing";
+import { calculateExtrusaoCoilLengthM } from "../services/extrusaoDrawingSvg";
 
 interface OpTechnicalSheetPanelProps {
   order: Order;
@@ -83,6 +95,7 @@ export function OpTechnicalSheetPanel({
   const [revisionReason, setRevisionReason] = useState("");
   const [showHistory, setShowHistory] = useState(false);
   const [printingMode, setPrintingMode] = useState<"ALL" | Sector | null>(null);
+  const [manualLengthOverride, setManualLengthOverride] = useState(false);
 
   const initialTab: Sector = useMemo(() => {
     const rota = draftFicha.setoresRota?.length ? draftFicha.setoresRota : getDefaultRotaByCategory(order.categoriaProduto);
@@ -102,6 +115,7 @@ export function OpTechnicalSheetPanel({
     setNumeroOpDraft(order.numeroOp || "");
     setCreatingRevision(false);
     setRevisionReason("");
+    setManualLengthOverride(false);
 
     const rota = nextFicha.setoresRota?.length ? nextFicha.setoresRota : getDefaultRotaByCategory(order.categoriaProduto);
     if (focusSector) {
@@ -115,12 +129,35 @@ export function OpTechnicalSheetPanel({
   const isLocked = isSectorOnly || (isEmitted && !creatingRevision);
   const previousOrderMatch = useMemo(() => findPreviousOrderWithSheet(order, allOrders), [order, allOrders]);
 
+  const assignedMachine = useMemo(
+    () => machines.find(m => m.id === order.maquinaId) || null,
+    [machines, order.maquinaId]
+  );
+
   const extrusao: OpFichaExtrusao = draftFicha.extrusao || {
     pesoBatidaKg: 100,
     formulacao: [],
     tratamento: "SEM_TRATAMENTO",
     corteExtrusao: "SLIT",
   };
+
+  const activeExtrusoraPerfil: OpExtrusoraPerfilId =
+    extrusao.maquinaExtrusao ||
+    ((extrusao.formulacao || []).length === 0
+      ? detectExtrusoraPerfilFromMachine(assignedMachine)
+      : "EF2");
+  const camadasConfig: OpExtrusaoCamadaConfig[] = useMemo(
+    () =>
+      extrusao.camadasConfig && extrusao.camadasConfig.length > 0
+        ? extrusao.camadasConfig
+        : EXTRUSORA_PERFIS[activeExtrusoraPerfil].camadas.map(c => ({ ...c })),
+    [extrusao.camadasConfig, activeExtrusoraPerfil]
+  );
+  const isCoex = camadasConfig.length > 1;
+  const totalCamadasPct = useMemo(
+    () => Math.round(camadasConfig.reduce((acc, c) => acc + (Number(c.proporcaoPct) || 0), 0) * 100) / 100,
+    [camadasConfig]
+  );
 
   const formulaSum = useMemo(() => getFormulacaoSumPct(extrusao.formulacao || []), [extrusao.formulacao]);
   const batchWeights = useMemo(
@@ -142,14 +179,70 @@ export function OpTechnicalSheetPanel({
     [draftOrderForValidation]
   );
 
+  const extrusaoLengthCalc = useMemo(
+    () =>
+      calculateExtrusaoCoilLengthM({
+        extrusao,
+        descricaoItem: order.descricaoItem,
+        material: order.material,
+        observacaoPedido: order.observacao,
+        categoriaProduto: order.categoriaProduto,
+      }),
+    [extrusao, order.descricaoItem, order.material, order.observacao, order.categoriaProduto]
+  );
+
   const updateExtrusao = (patch: Partial<OpFichaExtrusao>) => {
-    setDraftFicha(prev => ({
-      ...prev,
-      extrusao: {
-        ...(prev.extrusao || { pesoBatidaKg: 100, formulacao: [] }),
+    const isDirectLengthEdit = "comprimentoBobinaM" in patch;
+    const isWeightEdit = "pesoBobinaKg" in patch;
+    const affectsLength =
+      isWeightEdit ||
+      "larguraBobinaFinalMm" in patch ||
+      "larguraBalaoMm" in patch ||
+      "espessuraMicras" in patch ||
+      "corteExtrusao" in patch ||
+      "observacoes" in patch ||
+      "formulacao" in patch;
+
+    if (isDirectLengthEdit) {
+      setManualLengthOverride(Boolean(patch.comprimentoBobinaM && patch.comprimentoBobinaM > 0));
+    } else if (isWeightEdit) {
+      setManualLengthOverride(false);
+    }
+
+    setDraftFicha(prev => {
+      const currentExt: OpFichaExtrusao = prev.extrusao || {
+        pesoBatidaKg: 100,
+        formulacao: [],
+        tratamento: "SEM_TRATAMENTO",
+        corteExtrusao: "SLIT",
+      };
+      const merged: OpFichaExtrusao = {
+        ...currentExt,
         ...patch,
-      },
-    }));
+      };
+
+      if (!isDirectLengthEdit && affectsLength) {
+        if (isWeightEdit && (!merged.pesoBobinaKg || merged.pesoBobinaKg <= 0)) {
+          merged.comprimentoBobinaM = undefined;
+        } else if (isWeightEdit || !manualLengthOverride || !merged.comprimentoBobinaM) {
+          const calc = calculateExtrusaoCoilLengthM({
+            extrusao: merged,
+            descricaoItem: order.descricaoItem,
+            material: order.material,
+            observacaoPedido: order.observacao,
+            categoriaProduto: order.categoriaProduto,
+          });
+          if (calc.comprimentoM !== null) {
+            merged.comprimentoBobinaM = calc.comprimentoM;
+          }
+        }
+      }
+
+      return {
+        ...prev,
+        extrusao: merged,
+      };
+    });
   };
 
   const toggleSectorInRoute = (sector: Sector) => {
@@ -177,12 +270,21 @@ export function OpTechnicalSheetPanel({
       return;
     }
     const nextExt = buildExtrusaoFromBom(bom, insumos);
+    const targetPerfil = extrusao.maquinaExtrusao || activeExtrusoraPerfil;
+    const targetCamadas =
+      extrusao.camadasConfig && extrusao.camadasConfig.length > 0
+        ? extrusao.camadasConfig
+        : EXTRUSORA_PERFIS[targetPerfil].camadas.map(c => ({ ...c }));
+    const layeredFormula = recomputeFormulacaoWithLayers(nextExt.formulacao, targetCamadas);
     setDraftFicha(prev => ({
       ...prev,
       setoresRota: bom.setoresProcesso?.length ? [...bom.setoresProcesso] : prev.setoresRota,
       extrusao: {
         ...(prev.extrusao || {}),
         ...nextExt,
+        maquinaExtrusao: targetPerfil,
+        camadasConfig: targetCamadas,
+        formulacao: layeredFormula,
         larguraBalaoMm: prev.extrusao?.larguraBalaoMm,
         espessuraMicras: prev.extrusao?.espessuraMicras,
         larguraBobinaFinalMm: prev.extrusao?.larguraBobinaFinalMm,
@@ -202,16 +304,48 @@ export function OpTechnicalSheetPanel({
     );
   };
 
-  const handleAddFormulaRow = () => {
+  const handleSelectExtrusoraPerfil = (perfil: OpExtrusoraPerfilId) => {
+    if (isLocked) return;
+    const nextExt = applyExtrusoraPerfil(
+      { ...extrusao, camadasConfig },
+      perfil
+    );
+    updateExtrusao(nextExt);
+  };
+
+  const handleChangeLayerRatioPct = (camadaId: OpExtrusaoCamadaId, rawVal: string) => {
+    if (isLocked) return;
+    const num = parseFloat(rawVal.replace(",", "."));
+    const nextCamadas = camadasConfig.map(c =>
+      c.id === camadaId ? { ...c, proporcaoPct: isNaN(num) ? 0 : Math.max(0, Math.min(100, num)) } : c
+    );
+    const nextFormula = recomputeFormulacaoWithLayers(extrusao.formulacao || [], nextCamadas);
+    updateExtrusao({
+      maquinaExtrusao: activeExtrusoraPerfil,
+      camadasConfig: nextCamadas,
+      formulacao: nextFormula,
+    });
+  };
+
+  const handleAddFormulaRow = (camadaId: OpExtrusaoCamadaId = camadasConfig[0]?.id || "UNICA") => {
     if (isLocked) return;
     const defaultInsumo = insumos.find(i => i.categoria === "RESINA") || insumos[0];
+    const layerSum = getLayerFormulacaoSumPct(extrusao.formulacao || [], camadaId, camadasConfig);
+    const remaining = Math.max(0, Math.round((100 - layerSum) * 100) / 100);
     const nextRow: OpFormulacaoItem = {
       insumoId: defaultInsumo?.id,
       insumoCodigo: defaultInsumo?.codigo,
       insumoNome: defaultInsumo?.nome || "Resina PEBD",
-      percentual: Math.max(0, Math.round((100 - formulaSum) * 100) / 100),
+      camada: camadaId,
+      percentualNaCamada: remaining,
+      percentual: remaining,
     };
-    updateExtrusao({ formulacao: [...(extrusao.formulacao || []), nextRow] });
+    const nextFormula = recomputeFormulacaoWithLayers([...(extrusao.formulacao || []), nextRow], camadasConfig);
+    updateExtrusao({
+      maquinaExtrusao: activeExtrusoraPerfil,
+      camadasConfig,
+      formulacao: nextFormula,
+    });
   };
 
   const handleChangeFormulaInsumo = (idx: number, insumoId: string) => {
@@ -229,15 +363,30 @@ export function OpTechnicalSheetPanel({
 
   const handleChangeFormulaPct = (idx: number, val: string) => {
     const num = parseFloat(val.replace(",", "."));
+    const pctNaCamada = isNaN(num) ? 0 : Math.max(0, num);
     const next = [...(extrusao.formulacao || [])];
-    next[idx] = { ...next[idx], percentual: isNaN(num) ? 0 : Math.max(0, num) };
-    updateExtrusao({ formulacao: next });
+    const targetLayer = next[idx]?.camada || camadasConfig[0]?.id || "UNICA";
+    next[idx] = {
+      ...next[idx],
+      camada: targetLayer,
+      percentualNaCamada: pctNaCamada,
+      percentual: pctNaCamada,
+    };
+    updateExtrusao({
+      maquinaExtrusao: activeExtrusoraPerfil,
+      camadasConfig,
+      formulacao: recomputeFormulacaoWithLayers(next, camadasConfig),
+    });
   };
 
   const handleRemoveFormulaRow = (idx: number) => {
     if (isLocked) return;
     const next = (extrusao.formulacao || []).filter((_, i) => i !== idx);
-    updateExtrusao({ formulacao: next });
+    updateExtrusao({
+      maquinaExtrusao: activeExtrusoraPerfil,
+      camadasConfig,
+      formulacao: recomputeFormulacaoWithLayers(next, camadasConfig),
+    });
   };
 
   const handleSaveDraft = async () => {
@@ -578,11 +727,90 @@ export function OpTechnicalSheetPanel({
               </div>
             </div>
 
-            {/* Alerta de soma 100% (apenas para PCP / ADMIN) */}
+            {/* Seletor de Extrusora / Camadas (EF1 Coex 3C, EF2 Mono, EF3 Coex 2C) */}
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="block text-[11px] font-bold text-slate-800">
+                    Extrusora e Estrutura de Camadas
+                  </span>
+                  <span className="text-[10.5px] text-slate-500">
+                    {EXTRUSORA_PERFIS[activeExtrusoraPerfil].nome}
+                  </span>
+                </div>
+
+                {!hidePct && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(["EF1", "EF2", "EF3"] as OpExtrusoraPerfilId[]).map(pid => {
+                      const active = activeExtrusoraPerfil === pid;
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          disabled={isLocked}
+                          onClick={() => handleSelectExtrusoraPerfil(pid)}
+                          className={`h-8 px-2.5 rounded-md text-[11px] font-semibold border transition whitespace-nowrap ${
+                            active
+                              ? "bg-slate-900 text-white border-slate-900"
+                              : "bg-white text-slate-700 border-slate-300 hover:bg-slate-100"
+                          } ${isLocked ? "opacity-75 cursor-not-allowed" : "cursor-pointer"}`}
+                        >
+                          {EXTRUSORA_PERFIS[pid].rotuloCurto}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Proporção das camadas para Coex (oculto para SETOR) */}
+              {!hidePct && isCoex && (
+                <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-200">
+                  {camadasConfig.map(c => (
+                    <div key={c.id} className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-slate-700">{c.nome}:</span>
+                      {isLocked ? (
+                        <strong className="font-mono tabular-nums text-slate-900">{c.proporcaoPct}%</strong>
+                      ) : (
+                        <div className="flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            max={100}
+                            step="1"
+                            value={c.proporcaoPct}
+                            onChange={e => handleChangeLayerRatioPct(c.id, e.target.value)}
+                            className="w-16 h-7 px-2 bg-white border border-slate-300 rounded-md text-right font-mono font-bold text-slate-900 tabular-nums"
+                          />
+                          <span className="text-[11px] text-slate-500">%</span>
+                        </div>
+                      )}
+                      <span className="text-[10.5px] text-slate-500 font-mono tabular-nums">
+                        ({(((extrusao.pesoBatidaKg || 100) * c.proporcaoPct) / 100).toLocaleString("pt-BR", {
+                          maximumFractionDigits: 1,
+                        })}{" "}
+                        kg)
+                      </span>
+                    </div>
+                  ))}
+                  <span
+                    className={`ml-auto text-[11px] font-semibold tabular-nums ${
+                      Math.abs(totalCamadasPct - 100) <= 0.05 ? "text-emerald-700" : "text-red-700"
+                    }`}
+                  >
+                    Camadas: {totalCamadasPct.toFixed(1)}%
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Resumo global da mistura (apenas para PCP / ADMIN) */}
             {!hidePct && (
               <div
                 className={`flex items-center justify-between px-3 py-2 rounded-lg border text-[11px] font-semibold ${
-                  Math.abs(formulaSum - 100) <= 0.05
+                  emissionValidation.errors.every(
+                    err => !err.includes("soma") && !err.includes("Adicione ao menos 1") && !err.includes("proporções")
+                  ) && Math.abs(formulaSum - 100) <= 0.05
                     ? "bg-emerald-50 border-emerald-200 text-emerald-800"
                     : "bg-red-50 border-red-200 text-red-800"
                 }`}
@@ -594,16 +822,16 @@ export function OpTechnicalSheetPanel({
                     <AlertTriangle size={14} />
                   )}
                   <span>
-                    Soma da Formulação:{" "}
+                    Soma Global da Receita:{" "}
                     <strong className="font-mono tabular-nums">{formulaSum.toFixed(1)}%</strong>
                     {Math.abs(formulaSum - 100) > 0.05 &&
                       ` (diferença de ${(100 - formulaSum).toFixed(1)}%)`}
                   </span>
                 </div>
-                {!isLocked && (
+                {!isLocked && !isCoex && (
                   <button
                     type="button"
-                    onClick={handleAddFormulaRow}
+                    onClick={() => handleAddFormulaRow(camadasConfig[0]?.id || "UNICA")}
                     className="h-7 px-2.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-md font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
                   >
                     <Plus size={12} />
@@ -613,99 +841,163 @@ export function OpTechnicalSheetPanel({
               </div>
             )}
 
-            {/* Tabela da Formulação */}
-            <div className="overflow-x-auto border border-slate-200 rounded-lg">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
-                    <th className="py-2 px-3">Insumo / Matéria-Prima</th>
-                    {!hidePct && <th className="py-2 px-3 text-right w-28">Proporção (%)</th>}
-                    <th className="py-2 px-3 text-right w-32">Qtd p/ Batida</th>
-                    {!hidePct && !isLocked && <th className="py-2 px-2 w-10" />}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {batchWeights.length === 0 ? (
-                    <tr>
-                      <td colSpan={hidePct ? 2 : 4} className="py-5 px-3 text-center text-slate-500">
-                        {hidePct
-                          ? "Nenhuma formulação cadastrada pelo PCP para esta OP."
-                          : "Nenhum insumo na formulação. Importe da BOM Padrão ou adicione insumos manualmente."}
-                      </td>
-                    </tr>
-                  ) : (
-                    batchWeights.map((row, idx) => (
-                      <tr key={idx} className="hover:bg-slate-50/60">
-                        <td className="py-2 px-3 font-medium text-slate-900">
-                          {hidePct || isLocked ? (
-                            <div>
-                              <span>{row.insumoNome}</span>
-                              {row.insumoCodigo && (
-                                <span className="ml-2 font-mono text-[11px] text-slate-500">
-                                  {row.insumoCodigo}
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <select
-                              value={row.insumoId || ""}
-                              onChange={e => handleChangeFormulaInsumo(idx, e.target.value)}
-                              className="w-full h-8 px-2 bg-white border border-slate-300 rounded-md text-xs text-slate-900"
-                            >
-                              <option value="">{row.insumoNome || "Selecione o insumo"}</option>
-                              {insumos.map(ins => (
-                                <option key={ins.id} value={ins.id}>
-                                  {ins.codigo ? `${ins.codigo} — ` : ""}
-                                  {ins.nome} (Saldo: {Number(ins.estoque_atual || 0).toLocaleString("pt-BR")} {ins.unidade_medida})
-                                </option>
-                              ))}
-                            </select>
+            {/* Tabelas por Camada */}
+            <div className="space-y-3">
+              {camadasConfig.map(layer => {
+                const layerRows = batchWeights
+                  .map((row, idx) => ({ row, idx }))
+                  .filter(({ row }) => (row.camada || camadasConfig[0]?.id || "UNICA") === layer.id);
+                const layerSum = getLayerFormulacaoSumPct(extrusao.formulacao || [], layer.id, camadasConfig);
+                const layerBatchKg = Math.round((((extrusao.pesoBatidaKg || 100) * layer.proporcaoPct) / 100) * 100) / 100;
+                const layerValid = layerRows.length > 0 && Math.abs(layerSum - 100) <= 0.1;
+
+                return (
+                  <div key={layer.id} className="overflow-x-auto border border-slate-200 rounded-lg">
+                    {isCoex && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-100 border-b border-slate-200">
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <strong className="text-slate-900 uppercase tracking-wide">{layer.nome}</strong>
+                          <span className="text-slate-400">·</span>
+                          <span className="font-mono tabular-nums text-slate-700 font-semibold">
+                            Peso da camada: {layerBatchKg.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 2 })} kg
+                          </span>
+                          {!hidePct && (
+                            <>
+                              <span className="text-slate-400">·</span>
+                              <span className={`font-mono font-bold tabular-nums ${layerValid ? "text-emerald-700" : "text-red-700"}`}>
+                                Soma camada: {layerSum.toFixed(1)}%
+                              </span>
+                            </>
                           )}
-                        </td>
-
-                        {!hidePct && (
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
-                            {isLocked ? (
-                              <span className="font-semibold">{row.percentual.toFixed(1)}%</span>
-                            ) : (
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                step="0.1"
-                                value={row.percentual}
-                                onChange={e => handleChangeFormulaPct(idx, e.target.value)}
-                                className="w-20 h-8 px-2 bg-white border border-slate-300 rounded-md text-right font-mono font-semibold text-slate-900"
-                              />
-                            )}
-                          </td>
-                        )}
-
-                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 tabular-nums">
-                          {row.kgPorBatida.toLocaleString("pt-BR", {
-                            minimumFractionDigits: 2,
-                            maximumFractionDigits: 3,
-                          })}{" "}
-                          kg
-                        </td>
+                        </div>
 
                         {!hidePct && !isLocked && (
-                          <td className="py-2 px-2 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveFormulaRow(idx)}
-                              className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer"
-                              title="Remover linha"
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </td>
+                          <button
+                            type="button"
+                            onClick={() => handleAddFormulaRow(layer.id)}
+                            className="h-7 px-2.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                          >
+                            <Plus size={12} />
+                            <span>Adicionar em {layer.nome}</span>
+                          </button>
                         )}
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                      </div>
+                    )}
+
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                          <th className="py-2 px-3">Insumo / Matéria-Prima</th>
+                          {!hidePct && (
+                            <th className="py-2 px-3 text-right w-28">
+                              {isCoex ? "Na Camada (%)" : "Proporção (%)"}
+                            </th>
+                          )}
+                          {!hidePct && isCoex && <th className="py-2 px-3 text-right w-24">Global (%)</th>}
+                          <th className="py-2 px-3 text-right w-32">Qtd p/ Batida</th>
+                          {!hidePct && !isLocked && <th className="py-2 px-2 w-10" />}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {layerRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={hidePct ? 2 : isCoex ? 5 : 4} className="py-4 px-3 text-center text-slate-500">
+                              {hidePct
+                                ? "Nenhum insumo cadastrado nesta camada."
+                                : `Nenhum insumo na ${layer.nome}. Clique em adicionar para compor 100%.`}
+                            </td>
+                          </tr>
+                        ) : (
+                          layerRows.map(({ row, idx }) => {
+                            const pctNaCamada =
+                              row.percentualNaCamada !== undefined
+                                ? row.percentualNaCamada
+                                : layer.proporcaoPct > 0 && row.camada
+                                ? Math.round(((Number(row.percentual) || 0) / layer.proporcaoPct) * 100 * 100) / 100
+                                : row.percentual;
+
+                            return (
+                              <tr key={idx} className="hover:bg-slate-50/60">
+                                <td className="py-2 px-3 font-medium text-slate-900">
+                                  {hidePct || isLocked ? (
+                                    <div>
+                                      <span>{row.insumoNome}</span>
+                                      {row.insumoCodigo && (
+                                        <span className="ml-2 font-mono text-[11px] text-slate-500">
+                                          {row.insumoCodigo}
+                                        </span>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <select
+                                      value={row.insumoId || ""}
+                                      onChange={e => handleChangeFormulaInsumo(idx, e.target.value)}
+                                      className="w-full h-8 px-2 bg-white border border-slate-300 rounded-md text-xs text-slate-900"
+                                    >
+                                      <option value="">{row.insumoNome || "Selecione o insumo"}</option>
+                                      {insumos.map(ins => (
+                                        <option key={ins.id} value={ins.id}>
+                                          {ins.codigo ? `${ins.codigo} — ` : ""}
+                                          {ins.nome} (Saldo: {Number(ins.estoque_atual || 0).toLocaleString("pt-BR")} {ins.unidade_medida})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                </td>
+
+                                {!hidePct && (
+                                  <td className="py-2 px-3 text-right font-mono tabular-nums">
+                                    {isLocked ? (
+                                      <span className="font-semibold">{Number(pctNaCamada).toFixed(1)}%</span>
+                                    ) : (
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        max={100}
+                                        step="0.1"
+                                        value={pctNaCamada}
+                                        onChange={e => handleChangeFormulaPct(idx, e.target.value)}
+                                        className="w-20 h-8 px-2 bg-white border border-slate-300 rounded-md text-right font-mono font-semibold text-slate-900"
+                                      />
+                                    )}
+                                  </td>
+                                )}
+
+                                {!hidePct && isCoex && (
+                                  <td className="py-2 px-3 text-right font-mono text-slate-500 tabular-nums">
+                                    {Number(row.percentual).toFixed(2)}%
+                                  </td>
+                                )}
+
+                                <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 tabular-nums">
+                                  {row.kgPorBatida.toLocaleString("pt-BR", {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 3,
+                                  })}{" "}
+                                  kg
+                                </td>
+
+                                {!hidePct && !isLocked && (
+                                  <td className="py-2 px-2 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRemoveFormulaRow(idx)}
+                                      className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                                      title="Remover linha"
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                );
+              })}
             </div>
           </div>
 
@@ -781,9 +1073,27 @@ export function OpTechnicalSheetPanel({
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Comprimento da Bobina (m)
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-[11px] font-semibold text-slate-700">
+                    Comprimento da Bobina (m)
+                  </label>
+                  {!isLocked &&
+                    extrusaoLengthCalc.comprimentoM !== null &&
+                    extrusao.comprimentoBobinaM !== extrusaoLengthCalc.comprimentoM && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualLengthOverride(false);
+                          updateExtrusao({
+                            pesoBobinaKg: extrusao.pesoBobinaKg,
+                          });
+                        }}
+                        className="text-[10px] font-semibold text-blue-700 hover:underline cursor-pointer whitespace-nowrap"
+                      >
+                        Aplicar {extrusaoLengthCalc.comprimentoM.toLocaleString("pt-BR")} m
+                      </button>
+                    )}
+                </div>
                 <input
                   type="number"
                   min={0}
@@ -791,9 +1101,16 @@ export function OpTechnicalSheetPanel({
                   disabled={isLocked}
                   value={extrusao.comprimentoBobinaM ?? ""}
                   onChange={e => updateExtrusao({ comprimentoBobinaM: parseFloat(e.target.value) || undefined })}
-                  placeholder="Ex.: 1200"
+                  placeholder="Calculado pelo peso"
                   className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
                 />
+                <p className="mt-1 text-[10px] text-slate-500 tabular-nums">
+                  {extrusaoLengthCalc.comprimentoM !== null
+                    ? `Auto: ${extrusaoLengthCalc.densidadeGCm3.toFixed(2).replace(".", ",")} g/cm³ · ${
+                        extrusaoLengthCalc.paredes === 2 ? "tubular (2 paredes)" : "folha simples"
+                      }`
+                    : "Preencha largura final, espessura e peso p/ calcular metros."}
+                </p>
               </div>
 
               <div>
@@ -876,6 +1193,15 @@ export function OpTechnicalSheetPanel({
                 onChange={e => updateExtrusao({ observacoes: e.target.value })}
                 placeholder="Ex.: Usar corona lado externo, controlar largura no corte slit, bobinas de 45 kg."
                 className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg text-xs text-slate-900"
+              />
+            </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <ExtrusaoTechnicalDrawing
+                descricaoItem={order.descricaoItem}
+                material={order.material}
+                observacaoPedido={order.observacao}
+                extrusao={extrusao}
               />
             </div>
           </div>
@@ -1325,6 +1651,17 @@ export function OpTechnicalSheetPanel({
                 }))
               }
               className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+            />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100">
+            <PackagingTechnicalDrawing
+              descricaoItem={order.descricaoItem}
+              medidasSaco={draftFicha.corte?.medidasSaco}
+              tipoSolda={draftFicha.corte?.tipoSolda}
+              picoteOuFuro={draftFicha.corte?.picoteOuFuro}
+              observacoes={draftFicha.corte?.observacoes || order.observacao}
+              espessuraFallbackMicras={draftFicha.extrusao?.espessuraMicras}
             />
           </div>
         </div>

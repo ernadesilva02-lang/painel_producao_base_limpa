@@ -696,7 +696,7 @@ export function OrderManagement({
               ? "🛡️ Fechamento Técnico & Baixa Automática de Estoque"
               : "Sem produção para fechar"}
           </button>
-          {balance.steps.length > 0 && (
+          {balance.steps.length > 0 ? (
             <button
               type="button"
               className="secondary-action"
@@ -704,6 +704,20 @@ export function OrderManagement({
               onClick={() => setClosing(true)}
             >
               ✓ Fechamento Rápido (Sem Baixa)
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="secondary-action"
+              disabled={saving}
+              onClick={() => {
+                if (!observation.trim()) {
+                  setObservation("Arquivado / finalizado sem apontamento de produção");
+                }
+                setClosing(true);
+              }}
+            >
+              📦 Finalizar / Arquivar Pedido (Sem Produção)
             </button>
           )}
         </div>

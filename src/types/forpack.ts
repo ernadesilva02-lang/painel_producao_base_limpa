@@ -71,15 +71,29 @@ export type OpTratamentoTipo = "SEM_TRATAMENTO" | "INTERNO" | "EXTERNO";
 
 export type OpCorteExtrusaoTipo = "SLIT" | "GILETE" | "NENHUM";
 
+export type OpExtrusoraPerfilId = "EF1" | "EF2" | "EF3";
+
+export type OpExtrusaoCamadaId = "UNICA" | "A" | "B" | "C";
+
+export type OpExtrusaoCamadaConfig = {
+  id: OpExtrusaoCamadaId;
+  nome: string;
+  proporcaoPct: number;
+};
+
 export type OpFormulacaoItem = {
   insumoId?: string;
   insumoCodigo?: string;
   insumoNome: string;
-  percentual: number;
+  percentual: number; // % global na receita total (mantém compatibilidade com custos, densidade e baixa de estoque)
+  camada?: OpExtrusaoCamadaId;
+  percentualNaCamada?: number; // % da resina dentro da respectiva camada (0..100%)
 };
 
 export type OpFichaExtrusao = {
   pesoBatidaKg?: number;
+  maquinaExtrusao?: OpExtrusoraPerfilId;
+  camadasConfig?: OpExtrusaoCamadaConfig[];
   formulacao: OpFormulacaoItem[];
   larguraBalaoMm?: number;
   espessuraMicras?: number;

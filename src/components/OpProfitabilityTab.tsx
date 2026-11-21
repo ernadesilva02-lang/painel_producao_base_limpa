@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useMemo } from "react";
-import { OpFinancialSummary, CustoSetorDetalhe } from "../types/forpack";
+import { OpFinancialSummary, Order, Production, Machine } from "../types/forpack";
 import {
   loadAllOpFinancials,
+  OpFinancialSummaryExt,
   saveOpSellingPrice,
 } from "../services/financialEngine";
 import {
@@ -31,12 +32,15 @@ import {
 } from "lucide-react";
 
 interface OpProfitabilityTabProps {
+  orders?: Order[];
+  records?: Production[];
+  machines?: Machine[];
   onShowNotification?: (msg: string, type: "success" | "error") => void;
 }
 
-export function OpProfitabilityTab({ onShowNotification }: OpProfitabilityTabProps) {
+export function OpProfitabilityTab({ orders, records, machines, onShowNotification }: OpProfitabilityTabProps) {
   const [data, setData] = useState<{
-    summaries: OpFinancialSummary[];
+    summaries: OpFinancialSummaryExt[];
     totalReceita: number;
     totalCusto: number;
     totalLucro: number;
@@ -52,7 +56,7 @@ export function OpProfitabilityTab({ onShowNotification }: OpProfitabilityTabPro
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [rentabilidadeFilter, setRentabilidadeFilter] = useState<string>("TODAS");
-  const [sortBy, setSortBy] = useState<"OP_DESC" | "MARGEM_ASC" | "MARGEM_DESC" | "CUSTO_DESC" | "VOLUME_DESC">("OP_DESC");
+  const [sortBy, setSortBy] = useState<"DATA_DESC" | "OP_DESC" | "MARGEM_ASC" | "MARGEM_DESC" | "CUSTO_DESC" | "VOLUME_DESC">("DATA_DESC");
 
   // Modal de Detalhes da OP / Simulador
   const [selectedOp, setSelectedOp] = useState<OpFinancialSummary | null>(null);
@@ -63,10 +67,15 @@ export function OpProfitabilityTab({ onShowNotification }: OpProfitabilityTabPro
     if (onShowNotification) onShowNotification(msg, type);
   };
 
-  const loadData = async () => {
+  const loadData = async (forceFetchStorage = false) => {
     setLoading(true);
     try {
-      const res = await loadAllOpFinancials();
+      const res = await loadAllOpFinancials({
+        orders,
+        records,
+        machines,
+        forceFetchStorage,
+      });
       setData(res);
     } catch (err: any) {
       console.error(err);
@@ -77,32 +86,38 @@ export function OpProfitabilityTab({ onShowNotification }: OpProfitabilityTabPro
   };
 
   useEffect(() => {
-    loadData();
-  }, []);
+    loadData(false);
+  }, [orders, records, machines]);
 
   // Filtragem e Ordenação
   const filteredOps = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     return data.summaries
       .filter(op => {
         if (rentabilidadeFilter !== "TODAS" && op.status_lucratividade !== rentabilidadeFilter) {
           return false;
         }
-        if (searchQuery.trim()) {
-          const q = searchQuery.toLowerCase();
-          const matchOp = op.op_id.toLowerCase().includes(q);
-          const matchCliente = op.cliente.toLowerCase().includes(q);
-          const matchDesc = op.descricao_item.toLowerCase().includes(q);
-          const matchMat = op.material.toLowerCase().includes(q);
+        if (q) {
+          const matchOp = String(op.op_id ?? "").toLowerCase().includes(q);
+          const matchCliente = String(op.cliente ?? "").toLowerCase().includes(q);
+          const matchDesc = String(op.descricao_item ?? "").toLowerCase().includes(q);
+          const matchMat = String(op.material ?? "").toLowerCase().includes(q);
           return matchOp || matchCliente || matchDesc || matchMat;
         }
         return true;
       })
       .sort((a, b) => {
+        if (sortBy === "DATA_DESC") {
+          const da = a.data_ultima_producao ?? "";
+          const db = b.data_ultima_producao ?? "";
+          if (da !== db) return db.localeCompare(da);
+          return String(b.op_id).localeCompare(String(a.op_id), undefined, { numeric: true });
+        }
         if (sortBy === "OP_DESC") {
           const numA = parseInt(a.op_id, 10);
           const numB = parseInt(b.op_id, 10);
           if (!isNaN(numA) && !isNaN(numB)) return numB - numA;
-          return b.op_id.localeCompare(a.op_id);
+          return String(b.op_id).localeCompare(String(a.op_id));
         }
         if (sortBy === "MARGEM_ASC") return a.margem_lucro_pct - b.margem_lucro_pct;
         if (sortBy === "MARGEM_DESC") return b.margem_lucro_pct - a.margem_lucro_pct;
@@ -274,7 +289,8 @@ export function OpProfitabilityTab({ onShowNotification }: OpProfitabilityTabPro
               onChange={e => setSortBy(e.target.value as any)}
               className="h-10 text-xs px-3 bg-slate-50 border border-slate-200 rounded-xl font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition cursor-pointer"
             >
-              <option value="OP_DESC">Mais Recentes (Nº OP)</option>
+              <option value="DATA_DESC">Mais Recentes (Produção)</option>
+              <option value="OP_DESC">Maior Nº da OP</option>
               <option value="MARGEM_ASC">Margem Menor → Maior (Gargalos)</option>
               <option value="MARGEM_DESC">Margem Maior → Menor (Mais Lucrativas)</option>
               <option value="CUSTO_DESC">Maior Custo Total</option>
@@ -283,7 +299,7 @@ export function OpProfitabilityTab({ onShowNotification }: OpProfitabilityTabPro
 
             <button
               type="button"
-              onClick={loadData}
+              onClick={() => loadData(true)}
               disabled={loading}
               className="h-10 px-3 text-slate-600 hover:text-indigo-600 hover:bg-slate-50 rounded-xl transition border border-slate-200 flex items-center justify-center cursor-pointer shadow-2xs active:scale-95"
               title="Recalcular do banco"
@@ -379,7 +395,7 @@ export function OpProfitabilityTab({ onShowNotification }: OpProfitabilityTabPro
         {loading ? (
           <div className="p-12 text-center text-slate-500">
             <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-indigo-500" />
-            Processando custos reais de 186 ordens e apontamentos industriais...
+            Processando custos reais das ordens e apontamentos industriais...
           </div>
         ) : filteredOps.length === 0 ? (
           <div className="p-12 text-center text-slate-500">

@@ -3,10 +3,14 @@ import { Machine, Order, Sector } from "../types/forpack";
 import { categoryLabel, date, kg, number } from "../utils/formatters";
 import {
   CORTE_EXTRUSAO_LABELS,
+  EXTRUSORA_PERFIS,
   TRATAMENTO_LABELS,
   calculateBatchWeightsKg,
   getDefaultRotaByCategory,
+  getEffectiveCamadasConfig,
 } from "./opTechnicalSheetService";
+import { buildPackagingTechnicalSvg } from "./packagingDrawingSvg";
+import { buildExtrusaoTechnicalSvg } from "../services/extrusaoDrawingSvg";
 
 function escapeHtml(value: string | number | null | undefined): string {
   return String(value ?? "")
@@ -74,10 +78,76 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
       </div>
     `;
 
+    const camadas = getEffectiveCamadasConfig(ext);
+    const isCoex = camadas.length > 1;
+    const perfilNome = ext?.maquinaExtrusao ? EXTRUSORA_PERFIS[ext.maquinaExtrusao].nome : "Extrusão";
+    const colCount = hideFormulationPct ? 3 : isCoex ? 5 : 4;
+
     const formulaRowsHtml = rows.length
-      ? rows
-          .map(
-            (item, idx) => `
+      ? isCoex
+        ? camadas
+            .map(layer => {
+              const layerRows = rows.filter(
+                r => (r.camada || camadas[0]?.id || "UNICA") === layer.id
+              );
+              const layerKg = Math.round(((batchWeight * layer.proporcaoPct) / 100) * 100) / 100;
+              const layerHeadInfo = hideFormulationPct
+                ? `Peso da camada: ${layerKg.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 2 })} kg`
+                : `${layer.proporcaoPct}% do filme · ${layerKg.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 2 })} kg na batida`;
+
+              const subHeader = `
+                <tr class="layer-subhead">
+                  <td colspan="${colCount}">
+                    <strong>${escapeHtml(layer.nome.toUpperCase())}</strong>
+                    <span> · ${escapeHtml(layerHeadInfo)}</span>
+                  </td>
+                </tr>`;
+
+              if (layerRows.length === 0) {
+                return `${subHeader}<tr><td colspan="${colCount}" class="empty-cell">Sem insumos nesta camada.</td></tr>`;
+              }
+
+              return (
+                subHeader +
+                layerRows
+                  .map((item, idx) => {
+                    const pctCamada =
+                      item.percentualNaCamada !== undefined
+                        ? item.percentualNaCamada
+                        : layer.proporcaoPct > 0
+                        ? (Number(item.percentual) / layer.proporcaoPct) * 100
+                        : item.percentual;
+                    return `
+                  <tr>
+                    <td class="num">${idx + 1}</td>
+                    <td><strong>${escapeHtml(item.insumoNome)}</strong>${
+                      item.insumoCodigo ? `<span class="code-tag">${escapeHtml(item.insumoCodigo)}</span>` : ""
+                    }</td>
+                    ${
+                      hideFormulationPct
+                        ? ""
+                        : `<td class="num">${Number(pctCamada).toLocaleString("pt-BR", {
+                            minimumFractionDigits: 1,
+                            maximumFractionDigits: 1,
+                          })}%</td>
+                          <td class="num">${Number(item.percentual).toLocaleString("pt-BR", {
+                            minimumFractionDigits: 1,
+                            maximumFractionDigits: 2,
+                          })}%</td>`
+                    }
+                    <td class="num strong-cell">${item.kgPorBatida.toLocaleString("pt-BR", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 3,
+                    })} kg</td>
+                  </tr>`;
+                  })
+                  .join("")
+              );
+            })
+            .join("")
+        : rows
+            .map(
+              (item, idx) => `
           <tr>
             <td class="num">${idx + 1}</td>
             <td><strong>${escapeHtml(item.insumoNome)}</strong>${
@@ -96,9 +166,9 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
               maximumFractionDigits: 3,
             })} kg</td>
           </tr>`
-          )
-          .join("")
-      : `<tr><td colspan="${hideFormulationPct ? 3 : 4}" class="empty-cell">Formulação não preenchida nesta OP.</td></tr>`;
+            )
+            .join("")
+      : `<tr><td colspan="${colCount}" class="empty-cell">Formulação não preenchida nesta OP.</td></tr>`;
 
     return `
       <section class="block">
@@ -111,16 +181,22 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
 
       <section class="block">
         <div class="block-head">
-          <h3>RECEITA / FORMULAÇÃO DA MISTURA</h3>
+          <h3>RECEITA / FORMULAÇÃO DA MISTURA${isCoex ? ` · ${escapeHtml(perfilNome)}` : ""}</h3>
           <span>Base da Batida: <strong>${batchWeight.toLocaleString("pt-BR")} kg</strong></span>
         </div>
         <table class="data-table">
           <thead>
             <tr>
-              <th style="width:36px" class="num">#</th>
+              <th style="width:32px" class="num">#</th>
               <th>Matéria-Prima / Insumo</th>
-              ${hideFormulationPct ? "" : `<th style="width:95px" class="num">Proporção (%)</th>`}
-              <th style="width:130px" class="num">Qtd p/ Batida</th>
+              ${
+                hideFormulationPct
+                  ? ""
+                  : isCoex
+                  ? `<th style="width:86px" class="num">Na Camada (%)</th><th style="width:76px" class="num">Global (%)</th>`
+                  : `<th style="width:95px" class="num">Proporção (%)</th>`
+              }
+              <th style="width:120px" class="num">Qtd p/ Batida</th>
             </tr>
           </thead>
           <tbody>
@@ -271,8 +347,10 @@ export async function printOpTechnicalSheets(options: {
       const qrDataUrl = qrBySector.get(sec) || "";
       const sectorBody = buildSectorBodyHtml(order, sec, hideFormulationPct);
 
+      const sectorClass = sec === "EXTRUSÃO" ? "sector-extrusao" : "";
+
       return `
-      <article class="op-page ${idx < sectorsToPrint.length - 1 ? "break-after" : ""}">
+      <article class="op-page ${sectorClass} ${idx < sectorsToPrint.length - 1 ? "break-after" : ""}">
         <header class="op-header">
           <div class="brand-col">
             <div class="brand-badge">FP</div>
@@ -371,6 +449,52 @@ export async function printOpTechnicalSheets(options: {
             </tbody>
           </table>
         </section>
+        ${
+          sec === "EXTRUSÃO"
+            ? `
+        <section class="block drawing-block">
+          <div class="block-head">
+            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DA BOBINA (EXTRUSÃO)</h3>
+            <span>Planta CAD · Preto e Branco</span>
+          </div>
+          <div class="drawing-canvas">
+            ${buildExtrusaoTechnicalSvg(
+              {
+                descricaoItem: order.descricaoItem,
+                material: order.material,
+                observacaoPedido: order.observacao,
+                extrusao: order.fichaSetores?.extrusao,
+              },
+              `ext-print-${idx}`
+            )}
+          </div>
+        </section>`
+            : ""
+        }
+        ${
+          sec === "CORTE"
+            ? `
+        <section class="block drawing-block">
+          <div class="block-head">
+            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DA EMBALAGEM</h3>
+            <span>Planta CAD · Preto e Branco</span>
+          </div>
+          <div class="drawing-canvas">
+            ${buildPackagingTechnicalSvg(
+              {
+                descricaoItem: order.descricaoItem,
+                medidasSaco: order.fichaSetores?.corte?.medidasSaco,
+                tipoSolda: order.fichaSetores?.corte?.tipoSolda,
+                picoteOuFuro: order.fichaSetores?.corte?.picoteOuFuro,
+                observacoes: order.fichaSetores?.corte?.observacoes || order.observacao,
+                espessuraFallbackMicras: order.fichaSetores?.extrusao?.espessuraMicras,
+              },
+              `print-${idx}`
+            )}
+          </div>
+        </section>`
+            : ""
+        }
 
         <footer class="op-footer">
           <span>Painel Forpack Guaiúba · Emitido em ${escapeHtml(nowStr)}${
@@ -458,6 +582,16 @@ export async function printOpTechnicalSheets(options: {
     .empty-cell { text-align: center; color: #64748b; padding: 12px; font-style: italic; }
     .obs-box { padding: 9px; min-height: 44px; font-size: 10.5px; line-height: 1.45; white-space: pre-wrap; color: #1e293b; }
     .sign-table td { height: 22px; }
+    .drawing-block { break-inside: avoid; page-break-inside: avoid; }
+    .drawing-canvas { height: 178px; min-height: 170px; max-height: 190px; padding: 4px 8px; background: #fff; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    .drawing-canvas svg { width: 100%; height: 100%; display: block; }
+    .op-page.sector-extrusao { gap: 7px; }
+    .op-page.sector-extrusao .spec-cell { padding: 5px 8px; }
+    .op-page.sector-extrusao .data-table th, .op-page.sector-extrusao .data-table td { padding: 3.5px 7px; }
+    .op-page.sector-extrusao .layer-subhead td { background: #f1f5f9; font-size: 9px; color: #0f172a; padding: 3px 7px; }
+    .op-page.sector-extrusao .layer-subhead span { color: #475569; font-weight: 600; }
+    .op-page.sector-extrusao .obs-box { padding: 7px 9px; min-height: 36px; }
+    .op-page.sector-extrusao .sign-table td { height: 19px; }
     .op-footer { margin-top: auto; padding-top: 6px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 8.5px; color: #64748b; }
   </style>
 </head>

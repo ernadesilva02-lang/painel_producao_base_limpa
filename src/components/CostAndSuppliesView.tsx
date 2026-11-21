@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Insumo, InsumoCategoria, CustoSetorConfig, FichaTecnica, FichaTecnicaItem, ProductCategory, Sector, SECTORS, PRODUCT_CATEGORIES } from "../types/forpack";
+import { Insumo, InsumoCategoria, CustoSetorConfig, FichaTecnica, FichaTecnicaItem, ProductCategory, Sector, SECTORS, PRODUCT_CATEGORIES, Order, Production, Machine } from "../types/forpack";
 import {
   loadInsumos,
   saveInsumo,
@@ -38,7 +38,13 @@ import { WipBobinasTab } from "./WipBobinasTab";
 import { EstoqueMovimentacoesTab } from "./EstoqueMovimentacoesTab";
 import { OpProfitabilityTab } from "./OpProfitabilityTab";
 
-export function CostAndSuppliesView() {
+interface CostAndSuppliesViewProps {
+  orders?: Order[];
+  records?: Production[];
+  machines?: Machine[];
+}
+
+export function CostAndSuppliesView({ orders, records, machines }: CostAndSuppliesViewProps) {
   const [activeTab, setActiveTab] = useState<"rentabilidade" | "wip" | "insumos" | "movimentacoes" | "setores" | "fichas">("rentabilidade");
 
   // Insumos state
@@ -480,7 +486,12 @@ export function CostAndSuppliesView() {
 
       {/* TAB RENTABILIDADE & CUSTO REAL POR OP (ETAPA 4) */}
       {activeTab === "rentabilidade" && (
-        <OpProfitabilityTab onShowNotification={showNotification} />
+        <OpProfitabilityTab
+          orders={orders}
+          records={records}
+          machines={machines}
+          onShowNotification={showNotification}
+        />
       )}
 
       {/* TAB WIP: BOBINAS SEMI-ACABADAS (ETAPA 3) */}

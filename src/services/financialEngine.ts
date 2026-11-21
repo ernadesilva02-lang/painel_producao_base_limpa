@@ -5,6 +5,8 @@ import {
   Insumo,
   OpFichaSetores,
   Order,
+  Production,
+  Machine,
   Sector,
 } from "../types/forpack";
 import {
@@ -17,6 +19,7 @@ import {
   getDataSourceFlags,
 } from "./supabaseApi";
 import { getOrderFormulationCostPerKg } from "./opTechnicalSheetService";
+import { number } from "../utils/formatters";
 
 // ============================================================================
 // TIPOS
@@ -42,6 +45,7 @@ export interface ApontamentoRaw {
 export interface PedidoOpRaw {
   id: string;
   numero_op?: string | null;
+  raw_order_id?: string;
   cliente: string;
   descricao_item: string;
   material: string;
@@ -373,7 +377,11 @@ export function computeOpFinancial(
   const custoRealPorKg = Math.round((custoTotalFabricacao / pesoBaseDivisao) * 100) / 100;
 
   // Preço de venda: 1) salvo pelo usuário, 2) do pedido, 3) sugestão do sistema (ESTIMADO)
-  const precoSalvo = Number(savedPrices[op.id]) || 0;
+  const precoSalvo =
+    Number(savedPrices[op.id]) ||
+    (op.numero_op ? Number(savedPrices[op.numero_op]) : 0) ||
+    (op.raw_order_id ? Number(savedPrices[op.raw_order_id]) : 0) ||
+    0;
   const precoPedido = Number(op.preco_venda_kg) || 0;
   const precoEstimado = precoSalvo <= 0 && precoPedido <= 0;
   const precoVendaKg =
@@ -480,12 +488,31 @@ function totaisDe(list: OpFinancialSummaryExt[]): TotaisFinanceiros {
   return { quantidade: list.length, totalReceita, totalCusto, totalLucro, margemPct };
 }
 
-export async function loadAllOpFinancials(): Promise<LoadAllOpFinancialsResult> {
-  const avisos: string[] = [];
+export interface LoadAllOpFinancialsOptions {
+  orders?: Order[];
+  records?: Production[];
+  machines?: Machine[];
+  forceFetchStorage?: boolean;
+}
 
-  // Pedidos: select=* para funcionar com ou sem a coluna preco_venda_kg.
-  // Apontamentos: mesmas colunas de antes.
-  const [pedidos, apontamentos, custosSetor, insumos, savedPrices, storagePedidos] = await Promise.all([
+export async function loadAllOpFinancials(
+  options: LoadAllOpFinancialsOptions = {}
+): Promise<LoadAllOpFinancialsResult> {
+  const avisos: string[] = [];
+  const needOrdersFetch = options.forceFetchStorage || !options.orders;
+  const needRecordsFetch = options.forceFetchStorage || !options.records;
+  const needMachinesFetch = options.forceFetchStorage || !options.machines;
+
+  const [
+    pedidosRel,
+    apontamentosRel,
+    custosSetor,
+    insumos,
+    savedPrices,
+    storagePedidosRows,
+    storageRecordsRows,
+    storageMachinesRow,
+  ] = await Promise.all([
     fetchAllRows<PedidoOpRaw>("pedidos_op?select=*&order=id.asc").catch((err) => {
       console.error("[financialEngine] pedidos_op:", err);
       avisos.push("Não foi possível carregar os pedidos (pedidos_op). Os dados abaixo podem estar incompletos.");
@@ -496,7 +523,7 @@ export async function loadAllOpFinancials(): Promise<LoadAllOpFinancialsResult> 
       "apontamentos_producao?select=id,op_id,setor,maquina_id,qtd_produzida_kg,aparas_kg,picote_kg,horas_trabalhadas,material,cliente,descricao_item,data_producao&order=id.asc"
     ).catch((err) => {
       console.error("[financialEngine] apontamentos_producao:", err);
-      avisos.push("Não foi possível carregar os apontamentos de produção. Os custos abaixo podem estar incompletos.");
+      avisos.push("Não foi possível carregar os apontamentos históricos. Alguns lançamentos antigos podem faltar.");
       return [] as ApontamentoRaw[];
     }),
 
@@ -511,55 +538,169 @@ export async function loadAllOpFinancials(): Promise<LoadAllOpFinancialsResult> 
         return {} as Record<string, number>;
       }),
 
-    fetchAllRows<{ key: string; value: string }>("app_storage?select=key,value&key=like.pedido%3A%25")
-      .catch(() => [] as { key: string; value: string }[]),
+    needOrdersFetch
+      ? fetchAllRows<{ key: string; value: string }>("app_storage?select=key,value&key=like.pedido%3A%25")
+          .catch(() => [] as { key: string; value: string }[])
+      : Promise.resolve(null),
+
+    needRecordsFetch
+      ? fetchAllRows<{ key: string; value: string }>("app_storage?select=key,value&key=like.record%3A%25")
+          .catch(() => [] as { key: string; value: string }[])
+      : Promise.resolve(null),
+
+    needMachinesFetch
+      ? readStorageJson<Machine[]>("config:maquinas").catch(() => [] as Machine[])
+      : Promise.resolve(null),
   ]);
 
-  const storageOrderMap = new Map<string, Order>();
-  storagePedidos.forEach((row) => {
-    try {
-      const parsed = JSON.parse(row.value) as Order;
-      if (parsed?.id) {
-        storageOrderMap.set(parsed.id, parsed);
-        if (parsed.numeroOp) storageOrderMap.set(parsed.numeroOp, parsed);
-      }
-    } catch {
-      // ignora registro malformado
-    }
+  const ordersList: Order[] = storagePedidosRows
+    ? storagePedidosRows
+        .map((row) => {
+          try {
+            return JSON.parse(row.value) as Order;
+          } catch {
+            return null;
+          }
+        })
+        .filter((o): o is Order => Boolean(o && o.id))
+    : options.orders || [];
+
+  const machinesList: Machine[] = storageMachinesRow ?? options.machines ?? [];
+
+  const recordsList: Production[] = storageRecordsRows
+    ? storageRecordsRows
+        .map((row) => {
+          try {
+            return { ...(JSON.parse(row.value) as Production), _key: row.key };
+          } catch {
+            return null;
+          }
+        })
+        .filter((r): r is Production => Boolean(r))
+    : options.records || [];
+
+  const machineSectorMap = new Map<string, string>();
+  machinesList.forEach((m) => {
+    if (m.id && m.setor) machineSectorMap.set(String(m.id), m.setor.toUpperCase());
   });
+
+  // Indexa Orders do app_storage por id, numeroOp e numeroPedido
+  const storageOrderByKey = new Map<string, Order>();
+  ordersList.forEach((o) => {
+    if (o.id) storageOrderByKey.set(String(o.id).trim(), o);
+    if (o.numeroOp && String(o.numeroOp).trim()) storageOrderByKey.set(String(o.numeroOp).trim(), o);
+    if (o.numeroPedido && String(o.numeroPedido).trim()) storageOrderByKey.set(String(o.numeroPedido).trim(), o);
+  });
+
+  // Indexa pedidos_op relacional por id e numero_op
+  const relPedidoByKey = new Map<string, PedidoOpRaw>();
+  pedidosRel.forEach((p) => {
+    if (p.id) relPedidoByKey.set(String(p.id).trim(), p);
+    if (p.numero_op && String(p.numero_op).trim()) relPedidoByKey.set(String(p.numero_op).trim(), p);
+  });
+
+  const resolveCanonicalOpId = (rawId: string): string => {
+    const clean = String(rawId || "").trim();
+    if (!clean) return "";
+    const rich = storageOrderByKey.get(clean);
+    if (rich) {
+      return (rich.numeroOp && String(rich.numeroOp).trim()) || String(rich.id);
+    }
+    const rel = relPedidoByKey.get(clean);
+    if (rel) {
+      return (rel.numero_op && String(rel.numero_op).trim()) || String(rel.id);
+    }
+    return clean;
+  };
 
   if (getDataSourceFlags().custosSetorPadrao) {
     avisos.push("As taxas por setor ainda são os valores padrão do sistema; custo de máquina e mão de obra são estimativas.");
   }
 
-  // Agrupa apontamentos por OP
-  const apontamentosByOp = new Map<string, ApontamentoRaw[]>();
-  apontamentos.forEach((a) => {
-    if (!a.op_id) return;
-    if (!apontamentosByOp.has(a.op_id)) apontamentosByOp.set(a.op_id, []);
-    apontamentosByOp.get(a.op_id)!.push(a);
+  // Mescla apontamentos históricos (apontamentos_producao) + apontamentos atuais do painel (app_storage record:*)
+  // O registro mais recente do app_storage sobrescreve o histórico em caso de mesmo ID (evita duplicidade).
+  const mergedApontamentosById = new Map<string, ApontamentoRaw>();
+  apontamentosRel.forEach((a) => {
+    const key = String(a.id || "").trim();
+    if (key) mergedApontamentosById.set(key, a);
   });
 
-  const pedidoMap = new Map<string, PedidoOpRaw>();
-  pedidos.forEach((p) => {
-    const rich = storageOrderMap.get(p.id) || (p.numero_op ? storageOrderMap.get(p.numero_op) : undefined);
-    pedidoMap.set(p.id, rich?.fichaSetores ? { ...p, fichaSetores: rich.fichaSetores } : p);
+  recordsList.forEach((r) => {
+    const recId = String(r.id || r._key || "").trim();
+    const rawOrderId = String(r.idPedido || "").trim();
+    if (!recId || !rawOrderId) return;
+    const setor = machineSectorMap.get(String(r.maquinaId || "")) || "EXTRUSÃO";
+    const parsedApt: ApontamentoRaw = {
+      id: recId,
+      op_id: rawOrderId,
+      maquina_id: r.maquinaId,
+      setor,
+      data_producao: r.dataProducao,
+      turno: r.turno,
+      operador: r.operador,
+      qtd_produzida_kg: number(r.qtdProduzido),
+      aparas_kg: number(r.aparas),
+      picote_kg: number(r.picote),
+      material: r.material,
+      cliente: r.cliente,
+      descricao_item: r.descricaoItem,
+    };
+    mergedApontamentosById.set(recId, parsedApt);
+  });
+
+  // Agrupa apontamentos por OP canônica (numeroOp preferencial, ou id)
+  const apontamentosByOp = new Map<string, ApontamentoRaw[]>();
+  mergedApontamentosById.forEach((a) => {
+    const canonical = resolveCanonicalOpId(a.op_id);
+    if (!canonical) return;
+    if (!apontamentosByOp.has(canonical)) apontamentosByOp.set(canonical, []);
+    apontamentosByOp.get(canonical)!.push(a);
+  });
+
+  // Garante que OPs finalizadas com snapshot de fechamento também apareçam mesmo sem apontamento recente carregado
+  ordersList.forEach((o) => {
+    if ((o.statusProducao || "").toUpperCase() !== "FINALIZADO") return;
+    const canonical = (o.numeroOp && String(o.numeroOp).trim()) || String(o.id);
+    if (!canonical || apontamentosByOp.has(canonical)) return;
+    const pesoFinal = Number(o.fechamento?.pesoFinal || 0);
+    if (pesoFinal <= 0) return;
+    apontamentosByOp.set(canonical, [
+      {
+        id: `fechamento-${o.id}`,
+        op_id: canonical,
+        setor: "EXTRUSÃO",
+        data_producao: (o.dataConclusao || o.fechamento?.data || o.data || "").slice(0, 10),
+        qtd_produzida_kg: pesoFinal,
+        aparas_kg: Number(o.fechamento?.perdaReal || 0),
+        material: o.material,
+        cliente: o.cliente,
+        descricao_item: o.descricaoItem,
+      },
+    ]);
   });
 
   const summaries: OpFinancialSummaryExt[] = [];
 
-  apontamentosByOp.forEach((apts, opId) => {
+  apontamentosByOp.forEach((apts, canonicalOpId) => {
     const firstApt = apts[0];
-    const rich = storageOrderMap.get(opId);
+    const rich =
+      storageOrderByKey.get(canonicalOpId) ||
+      storageOrderByKey.get(String(firstApt?.op_id || "").trim());
+    const rel =
+      relPedidoByKey.get(canonicalOpId) ||
+      relPedidoByKey.get(String(firstApt?.op_id || "").trim()) ||
+      (rich?.id ? relPedidoByKey.get(rich.id) : undefined);
 
-    // Se não há cadastro do pedido, usa os dados do próprio apontamento.
-    const pedido: PedidoOpRaw = pedidoMap.get(opId) || {
-      id: opId,
-      cliente: rich?.cliente || firstApt?.cliente || "Cliente Industrial",
-      descricao_item: rich?.descricaoItem || firstApt?.descricao_item || "Item Plástico",
-      material: rich?.material || firstApt?.material || "PEBD",
-      quantidade_planejada_kg: Number(rich?.quantidade || 0) || 0,
-      status_producao: rich?.statusProducao || "FINALIZADO",
+    const pedido: PedidoOpRaw = {
+      id: canonicalOpId,
+      numero_op: rich?.numeroOp || rel?.numero_op || canonicalOpId,
+      raw_order_id: rich?.id || rel?.id,
+      cliente: rich?.cliente || rel?.cliente || firstApt?.cliente || "Cliente Industrial",
+      descricao_item: rich?.descricaoItem || rel?.descricao_item || firstApt?.descricao_item || "Item Plástico",
+      material: rich?.material || rel?.material || firstApt?.material || "PEBD",
+      quantidade_planejada_kg: number(rich?.quantidade) || Number(rel?.quantidade_planejada_kg || 0) || 0,
+      status_producao: rich?.statusProducao || rel?.status_producao || "FINALIZADO",
+      preco_venda_kg: rel?.preco_venda_kg,
       fichaSetores: rich?.fichaSetores,
     };
 
@@ -569,8 +710,7 @@ export async function loadAllOpFinancials(): Promise<LoadAllOpFinancialsResult> 
     }
   });
 
-  // Ordem: produção mais recente primeiro; empate pelo número da OP.
-  // (O comparador antigo misturava números e textos e podia gerar ordem instável.)
+  // Ordem padrão: produção mais recente primeiro; empate pelo número da OP.
   summaries.sort((a, b) => {
     const da = a.data_ultima_producao ?? "";
     const db = b.data_ultima_producao ?? "";
