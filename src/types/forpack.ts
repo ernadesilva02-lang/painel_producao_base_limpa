@@ -131,6 +131,8 @@ export type OpFichaLaminacao = {
 
 export type OpFichaRebobinadeira = {
   larguraFinalMm?: number;
+  pesoBobinaKg?: number;
+  comprimentoBobinaM?: number;
   pesoOuMetragemBobina?: string;
   diametroExternoMaxMm?: number;
   diametroTubeteMm?: number;

@@ -11,6 +11,11 @@ import {
 } from "./opTechnicalSheetService";
 import { buildPackagingTechnicalSvg } from "./packagingDrawingSvg";
 import { buildExtrusaoTechnicalSvg } from "../services/extrusaoDrawingSvg";
+import {
+  buildRebobinadeiraTechnicalSvg,
+  calculateRebobinadeiraCoilMetrics,
+  formatRebobinadeiraPesoMetragem,
+} from "./rebobinadeiraDrawingSvg";
 
 function escapeHtml(value: string | number | null | undefined): string {
   return String(value ?? "")
@@ -282,6 +287,21 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
 
   if (sector === "REBOBINADEIRA") {
     const reb = fichas?.rebobinadeira;
+    const rebMetrics = calculateRebobinadeiraCoilMetrics({
+      descricaoItem: order.descricaoItem,
+      material: order.material,
+      observacaoPedido: order.observacao,
+      categoriaProduto: order.categoriaProduto,
+      rebobinadeira: reb,
+      extrusao: fichas?.extrusao,
+      impressao: fichas?.impressao,
+    });
+    const pesoMetLabel =
+      formatRebobinadeiraPesoMetragem(reb) ||
+      (rebMetrics.pesoKg !== null && rebMetrics.comprimentoM !== null
+        ? `${rebMetrics.pesoKg.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} kg · ${rebMetrics.comprimentoM.toLocaleString("pt-BR", { maximumFractionDigits: 0 })} m`
+        : "—");
+    const diamExtMm = reb?.diametroExternoMaxMm || rebMetrics.diametroExternoMaxMm;
     return `
       <section class="block">
         <div class="block-head">
@@ -290,8 +310,8 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
         </div>
         <div class="spec-grid">
           <div class="spec-cell"><small>LARGURA FINAL</small><strong>${fmtNum(reb?.larguraFinalMm || fichas?.extrusao?.larguraBobinaFinalMm, "mm")}</strong></div>
-          <div class="spec-cell"><small>PESO / METRAGEM P/ BOBINA</small><strong>${escapeHtml(reb?.pesoOuMetragemBobina || "—")}</strong></div>
-          <div class="spec-cell"><small>DIÂMETRO EXTERNO MÁX.</small><strong>${fmtNum(reb?.diametroExternoMaxMm, "mm")}</strong></div>
+          <div class="spec-cell"><small>PESO / METRAGEM P/ BOBINA</small><strong>${escapeHtml(pesoMetLabel)}</strong></div>
+          <div class="spec-cell"><small>DIÂMETRO EXTERNO MÁX.</small><strong>${fmtNum(diamExtMm, "mm")}</strong></div>
           <div class="spec-cell"><small>TUBETE</small><strong>${fmtNum(reb?.diametroTubeteMm || fichas?.extrusao?.diametroTubeteMm, "mm")}</strong></div>
           <div class="spec-cell span-2"><small>REGRAS DE EMENDA</small><strong>${escapeHtml(reb?.regrasEmenda || "—")}</strong></div>
         </div>
@@ -368,8 +388,15 @@ export async function printOpTechnicalSheets(options: {
       const qrDataUrl = qrBySector.get(sec) || "";
       const sectorBody = buildSectorBodyHtml(order, sec, hideFormulationPct, idx);
 
-      const sectorClass = sec === "EXTRUSÃO" ? "sector-extrusao" : sec === "CORTE" ? "sector-corte" : "";
-      const corteDrawingHtml =
+      const sectorClass =
+        sec === "EXTRUSÃO"
+          ? "sector-extrusao"
+          : sec === "CORTE"
+          ? "sector-corte"
+          : sec === "REBOBINADEIRA"
+          ? "sector-rebobinadeira"
+          : "";
+      const sectorPostObsDrawingHtml =
         sec === "CORTE"
           ? `
         <section class="block drawing-block">
@@ -391,14 +418,37 @@ export async function printOpTechnicalSheets(options: {
             )}
           </div>
         </section>`
+          : sec === "REBOBINADEIRA"
+          ? `
+        <section class="block drawing-block">
+          <div class="block-head">
+            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DA BOBINA (REBOBINADEIRA)</h3>
+            <span>Planta CAD · Preto e Branco</span>
+          </div>
+          <div class="drawing-canvas">
+            ${buildRebobinadeiraTechnicalSvg(
+              {
+                descricaoItem: order.descricaoItem,
+                material: order.material,
+                observacaoPedido: order.observacao,
+                categoriaProduto: order.categoriaProduto,
+                rebobinadeira: order.fichaSetores?.rebobinadeira,
+                extrusao: order.fichaSetores?.extrusao,
+                impressao: order.fichaSetores?.impressao,
+              },
+              `reb-print-${idx}`
+            )}
+          </div>
+        </section>`
           : "";
 
-      const routeSummary = sec === "CORTE"
-        ? getOrderRouteSectorSummary(order, route, records, machines, totals, paletes)
-        : null;
+      const routeSummary =
+        sec === "CORTE" || sec === "REBOBINADEIRA"
+          ? getOrderRouteSectorSummary(order, route, records, machines, totals, paletes)
+          : null;
 
-      const corteResumoSetoresHtml =
-        sec === "CORTE" && routeSummary
+      const sectorResumoSetoresHtml =
+        (sec === "CORTE" || sec === "REBOBINADEIRA") && routeSummary
           ? `
         <section class="block sector-summary-block">
           <div class="block-head">
@@ -426,7 +476,7 @@ export async function printOpTechnicalSheets(options: {
         </section>`
           : "";
 
-      const conferenceRowCount = sec === "CORTE" ? 9 : sec === "EXTRUSÃO" ? 4 : 3;
+      const conferenceRowCount = sec === "CORTE" || sec === "REBOBINADEIRA" ? 9 : sec === "EXTRUSÃO" ? 4 : 3;
       const conferenceRowsHtml = Array.from({ length: conferenceRowCount })
         .map(() => `<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>`)
         .join("");
@@ -507,8 +557,8 @@ export async function printOpTechnicalSheets(options: {
         </div>
 
         ${sectorBody}
-        ${corteDrawingHtml}
-        ${corteResumoSetoresHtml}
+        ${sectorPostObsDrawingHtml}
+        ${sectorResumoSetoresHtml}
 
         <section class="block conference-block">
           <div class="block-head">
@@ -630,8 +680,8 @@ export async function printOpTechnicalSheets(options: {
     .op-page.sector-extrusao .obs-box { padding: 7px 9px; min-height: 36px; }
     .op-page.sector-extrusao .conference-block { break-inside: avoid; page-break-inside: avoid; }
     .op-page.sector-extrusao .sign-table td { height: 19px; }
-    .op-page.sector-corte { gap: 7px; }
-    .op-page.sector-corte .drawing-canvas { height: 174px; min-height: 170px; max-height: 185px; }
+    .op-page.sector-corte, .op-page.sector-rebobinadeira { gap: 7px; }
+    .op-page.sector-corte .drawing-canvas, .op-page.sector-rebobinadeira .drawing-canvas { height: 174px; min-height: 170px; max-height: 185px; }
     .sector-summary-block { break-inside: avoid; page-break-inside: avoid; }
     .sector-summary-grid { display: grid; }
     .sector-sum-cell { padding: 5px 8px; border-right: 1px solid #cbd5e1; text-align: center; background: #fff; color: #64748b; }
@@ -642,9 +692,9 @@ export async function printOpTechnicalSheets(options: {
     .sector-sum-cell:not(.has-prod) strong { color: #64748b; font-weight: 700; }
     .sector-sum-meta { margin-top: 2px; font-size: 8.5px; display: flex; align-items: center; justify-content: center; gap: 4px; font-variant-numeric: tabular-nums; }
     .sector-sum-meta b { color: #0f172a; }
-    .op-page.sector-corte .conference-block { break-inside: avoid; page-break-inside: avoid; }
-    .op-page.sector-corte .sign-table th { padding: 4.5px 8px; }
-    .op-page.sector-corte .sign-table td { height: 21px; padding: 2.5px 8px; }
+    .op-page.sector-corte .conference-block, .op-page.sector-rebobinadeira .conference-block { break-inside: avoid; page-break-inside: avoid; }
+    .op-page.sector-corte .sign-table th, .op-page.sector-rebobinadeira .sign-table th { padding: 4.5px 8px; }
+    .op-page.sector-corte .sign-table td, .op-page.sector-rebobinadeira .sign-table td { height: 21px; padding: 2.5px 8px; }
     .op-footer { margin-top: auto; padding-top: 6px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 8.5px; color: #64748b; }
   </style>
 </head>

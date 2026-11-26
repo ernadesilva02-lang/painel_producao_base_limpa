@@ -23,6 +23,7 @@ import {
   OpExtrusaoCamadaId,
   OpExtrusoraPerfilId,
   OpFichaExtrusao,
+  OpFichaRebobinadeira,
   OpFichaSetores,
   OpFormulacaoItem,
   OpRevisaoSnapshot,
@@ -57,7 +58,13 @@ import {
 import { printOpTechnicalSheets } from "../services/opPrintService";
 import { PackagingTechnicalDrawing } from "./PackagingTechnicalDrawing";
 import { ExtrusaoTechnicalDrawing } from "./ExtrusaoTechnicalDrawing";
+import { RebobinadeiraTechnicalDrawing } from "./RebobinadeiraTechnicalDrawing";
 import { calculateExtrusaoCoilLengthM } from "../services/extrusaoDrawingSvg";
+import {
+  calculateRebobinadeiraCoilMetrics,
+  formatRebobinadeiraPesoMetragem,
+  parseLegacyPesoOuMetragem,
+} from "../services/rebobinadeiraDrawingSvg";
 
 interface OpTechnicalSheetPanelProps {
   order: Order;
@@ -107,6 +114,8 @@ export function OpTechnicalSheetPanel({
   const [showHistory, setShowHistory] = useState(false);
   const [printingMode, setPrintingMode] = useState<"ALL" | Sector | null>(null);
   const [manualLengthOverride, setManualLengthOverride] = useState(false);
+  const [manualRebLengthOverride, setManualRebLengthOverride] = useState(false);
+  const [manualRebDiamOverride, setManualRebDiamOverride] = useState(false);
 
   const initialTab: Sector = useMemo(() => {
     const rota = draftFicha.setoresRota?.length ? draftFicha.setoresRota : getDefaultRotaByCategory(order.categoriaProduto);
@@ -127,6 +136,8 @@ export function OpTechnicalSheetPanel({
     setCreatingRevision(false);
     setRevisionReason("");
     setManualLengthOverride(false);
+    setManualRebLengthOverride(false);
+    setManualRebDiamOverride(false);
 
     const rota = nextFicha.setoresRota?.length ? nextFicha.setoresRota : getDefaultRotaByCategory(order.categoriaProduto);
     if (focusSector) {
@@ -252,6 +263,167 @@ export function OpTechnicalSheetPanel({
       return {
         ...prev,
         extrusao: merged,
+      };
+    });
+  };
+
+  const rebLegacyParsed = useMemo(
+    () => parseLegacyPesoOuMetragem(draftFicha.rebobinadeira?.pesoOuMetragemBobina),
+    [draftFicha.rebobinadeira?.pesoOuMetragemBobina]
+  );
+
+  const rebDisplayPesoKg =
+    draftFicha.rebobinadeira?.pesoBobinaKg ?? rebLegacyParsed.pesoKg ?? undefined;
+  const rebDisplayComprimentoM =
+    draftFicha.rebobinadeira?.comprimentoBobinaM ?? rebLegacyParsed.comprimentoM ?? undefined;
+
+  const rebobinadeiraCoilCalc = useMemo(
+    () =>
+      calculateRebobinadeiraCoilMetrics({
+        rebobinadeira: draftFicha.rebobinadeira,
+        extrusao,
+        descricaoItem: order.descricaoItem,
+        material: order.material,
+        observacaoPedido: order.observacao,
+        categoriaProduto: order.categoriaProduto,
+      }),
+    [
+      draftFicha.rebobinadeira,
+      extrusao,
+      order.descricaoItem,
+      order.material,
+      order.observacao,
+      order.categoriaProduto,
+    ]
+  );
+
+  const updateRebobinadeira = (patch: Partial<OpFichaRebobinadeira>) => {
+    const isWeightEdit = "pesoBobinaKg" in patch;
+    const isDirectLengthEdit = "comprimentoBobinaM" in patch;
+    const isDirectDiamEdit = "diametroExternoMaxMm" in patch;
+    const affectsGeometry =
+      isWeightEdit ||
+      isDirectLengthEdit ||
+      "larguraFinalMm" in patch ||
+      "diametroTubeteMm" in patch ||
+      "observacoes" in patch;
+
+    if (isDirectDiamEdit) {
+      setManualRebDiamOverride(Boolean(patch.diametroExternoMaxMm && patch.diametroExternoMaxMm > 0));
+    } else if (isWeightEdit || isDirectLengthEdit) {
+      setManualRebDiamOverride(false);
+    }
+
+    if (isDirectLengthEdit) {
+      setManualRebLengthOverride(Boolean(patch.comprimentoBobinaM && patch.comprimentoBobinaM > 0));
+    } else if (isWeightEdit) {
+      setManualRebLengthOverride(false);
+    }
+
+    setDraftFicha(prev => {
+      const currentReb: OpFichaRebobinadeira = prev.rebobinadeira || {};
+      const currentExt: OpFichaExtrusao | undefined = prev.extrusao || extrusao;
+      const legacy = parseLegacyPesoOuMetragem(currentReb.pesoOuMetragemBobina);
+
+      const merged: OpFichaRebobinadeira = {
+        ...currentReb,
+        ...patch,
+      };
+
+      if (!isWeightEdit && merged.pesoBobinaKg === undefined && legacy.pesoKg !== null && !isDirectLengthEdit) {
+        merged.pesoBobinaKg = legacy.pesoKg;
+      }
+
+      if (isWeightEdit) {
+        if (!merged.pesoBobinaKg || merged.pesoBobinaKg <= 0) {
+          merged.comprimentoBobinaM = undefined;
+          if (!manualRebDiamOverride) {
+            merged.diametroExternoMaxMm = undefined;
+          }
+        } else {
+          const calc = calculateRebobinadeiraCoilMetrics({
+            rebobinadeira: { ...merged, comprimentoBobinaM: undefined },
+            extrusao: currentExt,
+            descricaoItem: order.descricaoItem,
+            material: order.material,
+            observacaoPedido: order.observacao,
+            categoriaProduto: order.categoriaProduto,
+          });
+          if (calc.comprimentoM !== null) {
+            merged.comprimentoBobinaM = calc.comprimentoM;
+          }
+          if (calc.diametroExternoMaxMm !== null) {
+            merged.diametroExternoMaxMm = calc.diametroExternoMaxMm;
+          }
+        }
+      } else if (isDirectLengthEdit) {
+        if (!merged.comprimentoBobinaM || merged.comprimentoBobinaM <= 0) {
+          if (!manualRebDiamOverride) {
+            merged.diametroExternoMaxMm = undefined;
+          }
+        } else {
+          const shouldBackfillWeight = !merged.pesoBobinaKg || merged.pesoBobinaKg <= 0;
+          const calc = calculateRebobinadeiraCoilMetrics({
+            rebobinadeira: { ...merged, pesoBobinaKg: undefined },
+            extrusao: currentExt,
+            descricaoItem: order.descricaoItem,
+            material: order.material,
+            observacaoPedido: order.observacao,
+            categoriaProduto: order.categoriaProduto,
+          });
+          if (shouldBackfillWeight && calc.pesoKg !== null) {
+            merged.pesoBobinaKg = calc.pesoKg;
+          }
+          if (calc.diametroExternoMaxMm !== null) {
+            merged.diametroExternoMaxMm = calc.diametroExternoMaxMm;
+          }
+        }
+      } else if (!isDirectDiamEdit && affectsGeometry) {
+        if (merged.pesoBobinaKg && merged.pesoBobinaKg > 0 && !manualRebLengthOverride) {
+          const calc = calculateRebobinadeiraCoilMetrics({
+            rebobinadeira: { ...merged, comprimentoBobinaM: undefined },
+            extrusao: currentExt,
+            descricaoItem: order.descricaoItem,
+            material: order.material,
+            observacaoPedido: order.observacao,
+            categoriaProduto: order.categoriaProduto,
+          });
+          if (calc.comprimentoM !== null) {
+            merged.comprimentoBobinaM = calc.comprimentoM;
+          }
+          if (!manualRebDiamOverride && calc.diametroExternoMaxMm !== null) {
+            merged.diametroExternoMaxMm = calc.diametroExternoMaxMm;
+          }
+        } else if (merged.comprimentoBobinaM && merged.comprimentoBobinaM > 0) {
+          const calc = calculateRebobinadeiraCoilMetrics({
+            rebobinadeira: { ...merged, pesoBobinaKg: undefined },
+            extrusao: currentExt,
+            descricaoItem: order.descricaoItem,
+            material: order.material,
+            observacaoPedido: order.observacao,
+            categoriaProduto: order.categoriaProduto,
+          });
+          if (!merged.pesoBobinaKg && calc.pesoKg !== null) {
+            merged.pesoBobinaKg = calc.pesoKg;
+          }
+          if (!manualRebDiamOverride && calc.diametroExternoMaxMm !== null) {
+            merged.diametroExternoMaxMm = calc.diametroExternoMaxMm;
+          }
+        }
+      }
+
+      if (
+        (merged.pesoBobinaKg && merged.pesoBobinaKg > 0) ||
+        (merged.comprimentoBobinaM && merged.comprimentoBobinaM > 0)
+      ) {
+        merged.pesoOuMetragemBobina = formatRebobinadeiraPesoMetragem(merged);
+      } else if (isWeightEdit || isDirectLengthEdit) {
+        merged.pesoOuMetragemBobina = undefined;
+      }
+
+      return {
+        ...prev,
+        rebobinadeira: merged,
       };
     });
   };
@@ -1477,76 +1649,123 @@ export function OpTechnicalSheetPanel({
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">Largura Final (mm)</label>
               <input
                 type="number"
+                min={0}
+                step="1"
                 disabled={isLocked}
                 value={draftFicha.rebobinadeira?.larguraFinalMm ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    rebobinadeira: { ...(p.rebobinadeira || {}), larguraFinalMm: parseFloat(e.target.value) || undefined },
-                  }))
-                }
-                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+                onChange={e => updateRebobinadeira({ larguraFinalMm: parseFloat(e.target.value) || undefined })}
+                placeholder={extrusao.larguraBobinaFinalMm ? `Ex.: ${extrusao.larguraBobinaFinalMm}` : "Ex.: 300"}
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Peso / Metragem Bobina</label>
-              <input
-                type="text"
-                disabled={isLocked}
-                value={draftFicha.rebobinadeira?.pesoOuMetragemBobina ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    rebobinadeira: { ...(p.rebobinadeira || {}), pesoOuMetragemBobina: e.target.value },
-                  }))
-                }
-                placeholder="Ex.: 45 kg ou 1.000 m"
-                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Diâmetro Externo Máx. (mm)</label>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Peso da Bobina (kg)</label>
               <input
                 type="number"
+                min={0}
+                step="0.5"
+                disabled={isLocked}
+                value={rebDisplayPesoKg ?? ""}
+                onChange={e => updateRebobinadeira({ pesoBobinaKg: parseFloat(e.target.value) || undefined })}
+                placeholder="Ex.: 45"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+              />
+            </div>
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-[11px] font-semibold text-slate-700">Metragem da Bobina (m)</label>
+                {!isLocked &&
+                  rebobinadeiraCoilCalc.comprimentoM !== null &&
+                  rebDisplayComprimentoM !== rebobinadeiraCoilCalc.comprimentoM && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualRebLengthOverride(false);
+                        updateRebobinadeira({ pesoBobinaKg: rebDisplayPesoKg });
+                      }}
+                      className="text-[10px] font-semibold text-blue-700 hover:underline cursor-pointer whitespace-nowrap"
+                    >
+                      Aplicar {rebobinadeiraCoilCalc.comprimentoM.toLocaleString("pt-BR")} m
+                    </button>
+                  )}
+              </div>
+              <input
+                type="number"
+                min={0}
+                step="10"
+                disabled={isLocked}
+                value={rebDisplayComprimentoM ?? ""}
+                onChange={e => updateRebobinadeira({ comprimentoBobinaM: parseFloat(e.target.value) || undefined })}
+                placeholder="Calculado pelo peso"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
+              />
+              <p className="mt-1 text-[10px] text-slate-500 tabular-nums">
+                {rebobinadeiraCoilCalc.comprimentoM !== null && rebobinadeiraCoilCalc.espessuraMicras
+                  ? `Auto: ${rebobinadeiraCoilCalc.densidadeGCm3.toFixed(2).replace(".", ",")} g/cm³ · ${rebobinadeiraCoilCalc.espessuraMicras} µm`
+                  : "Informe largura, espessura (Extrusão/item) e peso."}
+              </p>
+            </div>
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-[11px] font-semibold text-slate-700">Diâmetro Externo Máx. (mm)</label>
+                {!isLocked &&
+                  rebobinadeiraCoilCalc.diametroExternoMaxMm !== null &&
+                  draftFicha.rebobinadeira?.diametroExternoMaxMm !== rebobinadeiraCoilCalc.diametroExternoMaxMm && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualRebDiamOverride(false);
+                        updateRebobinadeira({
+                          diametroExternoMaxMm: rebobinadeiraCoilCalc.diametroExternoMaxMm ?? undefined,
+                        });
+                      }}
+                      className="text-[10px] font-semibold text-blue-700 hover:underline cursor-pointer whitespace-nowrap"
+                    >
+                      Aplicar {rebobinadeiraCoilCalc.diametroExternoMaxMm} mm
+                    </button>
+                  )}
+              </div>
+              <input
+                type="number"
+                min={0}
+                step="1"
                 disabled={isLocked}
                 value={draftFicha.rebobinadeira?.diametroExternoMaxMm ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    rebobinadeira: { ...(p.rebobinadeira || {}), diametroExternoMaxMm: parseFloat(e.target.value) || undefined },
-                  }))
+                onChange={e => updateRebobinadeira({ diametroExternoMaxMm: parseFloat(e.target.value) || undefined })}
+                placeholder={
+                  rebobinadeiraCoilCalc.diametroExternoMaxMm
+                    ? `Auto: ${rebobinadeiraCoilCalc.diametroExternoMaxMm}`
+                    : "Calculado pelo peso"
                 }
-                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
               />
+              <p className="mt-1 text-[10px] text-slate-500 tabular-nums">
+                {rebobinadeiraCoilCalc.diametroExternoMaxMm !== null
+                  ? `Auto (tubete Ø ${rebobinadeiraCoilCalc.tubeteMm} mm)`
+                  : "Calculado automaticamente pelo peso/metragem."}
+              </p>
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">Tubete (mm)</label>
               <input
                 type="number"
+                min={0}
+                step="1"
                 disabled={isLocked}
                 value={draftFicha.rebobinadeira?.diametroTubeteMm ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    rebobinadeira: { ...(p.rebobinadeira || {}), diametroTubeteMm: parseFloat(e.target.value) || undefined },
-                  }))
-                }
-                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+                onChange={e => updateRebobinadeira({ diametroTubeteMm: parseFloat(e.target.value) || undefined })}
+                placeholder={extrusao.diametroTubeteMm ? `Ex.: ${extrusao.diametroTubeteMm}` : "Ex.: 76"}
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono tabular-nums text-slate-900"
               />
             </div>
-            <div className="sm:col-span-2">
+            <div>
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">Regras de Emenda</label>
               <input
                 type="text"
                 disabled={isLocked}
                 value={draftFicha.rebobinadeira?.regrasEmenda ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    rebobinadeira: { ...(p.rebobinadeira || {}), regrasEmenda: e.target.value },
-                  }))
-                }
-                placeholder="Ex.: Máximo 1 emenda identificada com fita colorida"
+                onChange={e => updateRebobinadeira({ regrasEmenda: e.target.value })}
+                placeholder="Ex.: Máximo 1 emenda"
                 className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
               />
             </div>
@@ -1557,14 +1776,66 @@ export function OpTechnicalSheetPanel({
               rows={2}
               disabled={isLocked}
               value={draftFicha.rebobinadeira?.observacoes ?? ""}
-              onChange={e =>
-                setDraftFicha(p => ({
-                  ...p,
-                  rebobinadeira: { ...(p.rebobinadeira || {}), observacoes: e.target.value },
-                }))
-              }
+              onChange={e => updateRebobinadeira({ observacoes: e.target.value })}
               className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
             />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100">
+            <RebobinadeiraTechnicalDrawing
+              descricaoItem={order.descricaoItem}
+              material={order.material}
+              observacaoPedido={order.observacao}
+              categoriaProduto={order.categoriaProduto}
+              rebobinadeira={draftFicha.rebobinadeira}
+              extrusao={draftFicha.extrusao}
+              impressao={draftFicha.impressao}
+            />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                <BarChart2 className="w-3.5 h-3.5 text-blue-600" />
+                <span>Resumo Produzido nos Setores (Rota da OP)</span>
+              </div>
+              {corteRouteSummary.plannedKg > 0 && (
+                <span className="text-[11px] text-slate-500 font-mono">
+                  Pedido: <strong className="text-slate-800">{kg(corteRouteSummary.plannedKg)}</strong>
+                </span>
+              )}
+            </div>
+            <div
+              className="grid gap-2"
+              style={{
+                gridTemplateColumns: `repeat(${Math.max(1, Math.min(5, corteRouteSummary.items.length))}, minmax(0, 1fr))`,
+              }}
+            >
+              {corteRouteSummary.items.map(item => (
+                <div
+                  key={item.sector}
+                  className={`p-2 rounded-lg border text-center ${
+                    item.producedKg > 0
+                      ? "bg-amber-50/70 border-amber-200 text-slate-900"
+                      : "bg-slate-50 border-slate-200 text-slate-500"
+                  }`}
+                >
+                  <div className="text-[11px] font-bold truncate">{item.label}</div>
+                  <div className="font-mono font-bold text-xs text-slate-900 mt-0.5 tabular-nums">
+                    {item.producedKg > 0 ? kg(item.producedKg) : "0,0 kg"}
+                  </div>
+                  <div className="text-[10px] font-semibold mt-0.5 tabular-nums">
+                    <span className={item.pct >= 100 ? "text-emerald-700 font-bold" : ""}>
+                      {corteRouteSummary.plannedKg > 0 ? `${item.pct}%` : "—"}
+                    </span>
+                    <span className="mx-1 text-slate-400">·</span>
+                    <span>
+                      {item.countLabel}: <strong className="text-slate-800">{item.bobinasCount}</strong>
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}
