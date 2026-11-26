@@ -442,17 +442,28 @@ export function DailyLaunches({
   // Helper para comparar OP/Pedido com tolerância
   const isOrderMatch = (recOrPaleteOp: string | undefined | null, order: Order): boolean => {
     if (!recOrPaleteOp || !order) return false;
-    const target = String(recOrPaleteOp).replace(/^OP\s*#?/i, "").replace(/^PED\s*#?/i, "").trim().toLowerCase();
-    const oId = String(order.id || "").replace(/^OP\s*#?/i, "").replace(/^PED\s*#?/i, "").trim().toLowerCase();
-    const oOp = String(order.numeroOp || "").replace(/^OP\s*#?/i, "").trim().toLowerCase();
-    const oPed = String(order.numeroPedido || "").replace(/^PED\s*#?/i, "").trim().toLowerCase();
+    const cleanNum = (val: string | undefined | null) =>
+      String(val || "")
+        .replace(/^OP\s*[#:-]?\s*/i, "")
+        .replace(/^PED\s*#?/i, "")
+        .trim()
+        .toLowerCase();
+    const target = cleanNum(recOrPaleteOp);
+    const oId = cleanNum(order.id);
+    const oOp = cleanNum(order.numeroOp);
+    const oPed = cleanNum(order.numeroPedido);
     return (
       (!!oId && target === oId) ||
       (!!oOp && target === oOp) ||
       (!!oPed && target === oPed) ||
-      (!!order.id && target === order.id.toLowerCase())
+      (!!order.id && String(recOrPaleteOp).trim().toLowerCase() === order.id.trim().toLowerCase())
     );
   };
+
+  const isPaleteMatchOrder = (palete: PaleteRomaneio, order: Order): boolean =>
+    isOrderMatch(palete.opId, order) ||
+    isOrderMatch(palete.numeroOp, order) ||
+    isOrderMatch(palete.numeroPedido, order);
 
   // Mapa de OPs ativas programadas por Máquina
   // Regra PCP: Pedidos ativos onde order.maquinaId === machine.id, ordenados por ordemFila
@@ -1350,20 +1361,27 @@ export function DailyLaunches({
                 const isExtrusao = machine.setor.toUpperCase().includes("EXTRUS");
                 const isRebobinadeira = machine.setor.toUpperCase().includes("REBOBIN");
 
-                // Paletes vinculados a esta máquina
-                const machinePaletes = allPaletes.filter(
-                  p => isMachineMatch(p.maquinaId || p.maquinaNome, machine)
-                );
-                // Se a máquina possui uma OP ativa, prioriza palete aberto desta OP específica
-                const openPaleteForActiveOrder = activeOrder
-                  ? machinePaletes.find(
-                      p =>
-                        p.status === "ABERTO" &&
-                        isOrderMatch(p.opId || p.numeroOp || p.numeroPedido, activeOrder)
+                // Paletes vinculados a esta máquina (mais recentes primeiro)
+                const machinePaletes = allPaletes
+                  .filter(p => isMachineMatch(p.maquinaId || p.maquinaNome, machine))
+                  .sort((a, b) =>
+                    (b.updated_at || b.fechado_em || b.created_at || b.data || "").localeCompare(
+                      a.updated_at || a.fechado_em || a.created_at || a.data || ""
                     )
+                  );
+                // Se a máquina possui uma OP ativa, vincula apenas palete aberto da própria OP ativa
+                const openPaleteForActiveOrder = activeOrder
+                  ? machinePaletes.find(p => p.status === "ABERTO" && isPaleteMatchOrder(p, activeOrder))
                   : undefined;
-                const openPalete = openPaleteForActiveOrder || machinePaletes.find(p => p.status === "ABERTO");
-                const lastClosedPalete = machinePaletes.find(p => p.status === "FECHADO");
+                const openPalete = activeOrder
+                  ? openPaleteForActiveOrder
+                  : machinePaletes.find(p => p.status === "ABERTO");
+                const otherOpenPalete = activeOrder
+                  ? machinePaletes.find(p => p.status === "ABERTO" && !isPaleteMatchOrder(p, activeOrder))
+                  : undefined;
+                const lastClosedPalete = activeOrder
+                  ? machinePaletes.find(p => p.status === "FECHADO" && isPaleteMatchOrder(p, activeOrder))
+                  : machinePaletes.find(p => p.status === "FECHADO");
 
                 // Todos os apontamentos feitos nesta máquina (ordenados pelo mais recente)
                 const machineAllRecords = productionRecords
@@ -1385,21 +1403,25 @@ export function DailyLaunches({
                 // Último apontamento registrado na máquina (da data selecionada ou o mais recente geral)
                 const lastRecord = machineTodayRecords[0] || machineAllRecords[0] || null;
 
-                // Progresso da OP ativa se houver
+                // Progresso da OP ativa nesta máquina (com correspondência estrita por OP/Pedido quando idPedido estiver preenchido)
                 const targetKg = activeOrder ? number(activeOrder.quantidade) : 0;
                 const orderProducedOnMachine = activeOrder
                   ? productionRecords
-                      .filter(
-                        r =>
-                          (isOrderMatch(r.idPedido, activeOrder) ||
-                            (r.cliente &&
-                              activeOrder.cliente &&
-                              r.cliente.trim().toLowerCase() === activeOrder.cliente.trim().toLowerCase() &&
-                              r.descricaoItem &&
-                              activeOrder.descricaoItem &&
-                              r.descricaoItem.trim().toLowerCase() === activeOrder.descricaoItem.trim().toLowerCase())) &&
-                          isMachineMatch(r.maquinaId, machine)
-                      )
+                      .filter(r => {
+                        if (!isMachineMatch(r.maquinaId, machine)) return false;
+                        const hasRecordOrderId = Boolean(r.idPedido && r.idPedido.trim());
+                        if (hasRecordOrderId) {
+                          return isOrderMatch(r.idPedido, activeOrder);
+                        }
+                        return Boolean(
+                          r.cliente &&
+                            activeOrder.cliente &&
+                            r.cliente.trim().toLowerCase() === activeOrder.cliente.trim().toLowerCase() &&
+                            r.descricaoItem &&
+                            activeOrder.descricaoItem &&
+                            r.descricaoItem.trim().toLowerCase() === activeOrder.descricaoItem.trim().toLowerCase()
+                        );
+                      })
                       .reduce((sum, r) => sum + number(r.qtdProduzido), 0)
                   : 0;
 
@@ -1634,7 +1656,7 @@ export function DailyLaunches({
                             )}
                           </div>
 
-                          {/* PALETE EM MONTAGEM NA MÁQUINA */}
+                          {/* PALETE EM MONTAGEM NA MÁQUINA (pertencente à OP ativa) */}
                           {openPalete && (
                             <div className="mt-2.5 p-2 bg-amber-50/90 border border-amber-200 rounded-lg flex items-center justify-between text-xs">
                               <div className="flex items-center gap-2">
@@ -1658,6 +1680,23 @@ export function DailyLaunches({
                               >
                                 <span>Pesar</span>
                                 <ArrowUpRight className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Aviso separado se existir lote aberto pendente de outra OP anterior nesta máquina */}
+                          {!openPalete && otherOpenPalete && (
+                            <div className="mt-2 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2 text-[11px] text-slate-600">
+                              <span className="truncate">
+                                Lote pendente de outra OP (<strong className="font-mono text-slate-800">{otherOpenPalete.numeroPalete}</strong> ·{" "}
+                                {otherOpenPalete.pesoLiquidoTotal.toFixed(1)} kg)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenPaleteModal(otherOpenPalete, machine, null)}
+                                className="px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-300 rounded text-[10px] font-semibold text-slate-700 shrink-0 cursor-pointer"
+                              >
+                                Abrir
                               </button>
                             </div>
                           )}

@@ -1,6 +1,6 @@
 import QRCode from "qrcode";
-import { Machine, Order, Sector } from "../types/forpack";
-import { categoryLabel, date, kg, number } from "../utils/formatters";
+import { Machine, Order, PaleteRomaneio, Production, Sector, Totals } from "../types/forpack";
+import { categoryLabel, date, getOrderRouteSectorSummary, kg, number } from "../utils/formatters";
 import {
   CORTE_EXTRUSAO_LABELS,
   EXTRUSORA_PERFIS,
@@ -26,7 +26,7 @@ function fmtNum(val: number | undefined | null, suffix = ""): string {
   return `${Number(val).toLocaleString("pt-BR", { maximumFractionDigits: 2 })}${suffix ? ` ${suffix}` : ""}`;
 }
 
-function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: boolean): string {
+function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: boolean, pageIdx = 0): string {
   const fichas = order.fichaSetores;
   if (sector === "EXTRUSÃO") {
     const ext = fichas?.extrusao;
@@ -181,6 +181,31 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
 
       <section class="block">
         <div class="block-head">
+          <h3>OBSERVAÇÕES PARA O OPERADOR</h3>
+        </div>
+        <div class="obs-box">${escapeHtml(ext?.observacoes || order.observacao || "Sem observações adicionais para a extrusão.")}</div>
+      </section>
+
+      <section class="block drawing-block">
+        <div class="block-head">
+          <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DA BOBINA (EXTRUSÃO)</h3>
+          <span>Planta CAD · Preto e Branco</span>
+        </div>
+        <div class="drawing-canvas">
+          ${buildExtrusaoTechnicalSvg(
+            {
+              descricaoItem: order.descricaoItem,
+              material: order.material,
+              observacaoPedido: order.observacao,
+              extrusao: order.fichaSetores?.extrusao,
+            },
+            `ext-print-${pageIdx}`
+          )}
+        </div>
+      </section>
+
+      <section class="block">
+        <div class="block-head">
           <h3>RECEITA / FORMULAÇÃO DA MISTURA${isCoex ? ` · ${escapeHtml(perfilNome)}` : ""}</h3>
           <span>Base da Batida: <strong>${batchWeight.toLocaleString("pt-BR")} kg</strong></span>
         </div>
@@ -203,13 +228,6 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
             ${formulaRowsHtml}
           </tbody>
         </table>
-      </section>
-
-      <section class="block">
-        <div class="block-head">
-          <h3>OBSERVAÇÕES PARA O OPERADOR</h3>
-        </div>
-        <div class="obs-box">${escapeHtml(ext?.observacoes || order.observacao || "Sem observações adicionais para a extrusão.")}</div>
       </section>
     `;
   }
@@ -312,8 +330,11 @@ export async function printOpTechnicalSheets(options: {
   machines: Machine[];
   mode: "ALL" | Sector;
   hideFormulationPct: boolean;
+  records?: Production[];
+  totals?: Map<string, Totals>;
+  paletes?: PaleteRomaneio[];
 }): Promise<void> {
-  const { order, machines, mode, hideFormulationPct } = options;
+  const { order, machines, mode, hideFormulationPct, records = [], totals, paletes = [] } = options;
   const route = order.fichaSetores?.setoresRota?.length
     ? order.fichaSetores.setoresRota
     : getDefaultRotaByCategory(order.categoriaProduto);
@@ -345,9 +366,70 @@ export async function printOpTechnicalSheets(options: {
   const pagesHtml = sectorsToPrint
     .map((sec, idx) => {
       const qrDataUrl = qrBySector.get(sec) || "";
-      const sectorBody = buildSectorBodyHtml(order, sec, hideFormulationPct);
+      const sectorBody = buildSectorBodyHtml(order, sec, hideFormulationPct, idx);
 
-      const sectorClass = sec === "EXTRUSÃO" ? "sector-extrusao" : "";
+      const sectorClass = sec === "EXTRUSÃO" ? "sector-extrusao" : sec === "CORTE" ? "sector-corte" : "";
+      const corteDrawingHtml =
+        sec === "CORTE"
+          ? `
+        <section class="block drawing-block">
+          <div class="block-head">
+            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DA EMBALAGEM</h3>
+            <span>Planta CAD · Preto e Branco</span>
+          </div>
+          <div class="drawing-canvas">
+            ${buildPackagingTechnicalSvg(
+              {
+                descricaoItem: order.descricaoItem,
+                medidasSaco: order.fichaSetores?.corte?.medidasSaco,
+                tipoSolda: order.fichaSetores?.corte?.tipoSolda,
+                picoteOuFuro: order.fichaSetores?.corte?.picoteOuFuro,
+                observacoes: order.fichaSetores?.corte?.observacoes || order.observacao,
+                espessuraFallbackMicras: order.fichaSetores?.extrusao?.espessuraMicras,
+              },
+              `print-${idx}`
+            )}
+          </div>
+        </section>`
+          : "";
+
+      const routeSummary = sec === "CORTE"
+        ? getOrderRouteSectorSummary(order, route, records, machines, totals, paletes)
+        : null;
+
+      const corteResumoSetoresHtml =
+        sec === "CORTE" && routeSummary
+          ? `
+        <section class="block sector-summary-block">
+          <div class="block-head">
+            <h3>RESUMO PRODUZIDO NOS SETORES</h3>
+            <span>Rota da OP · Pedido: <strong>${escapeHtml(
+              routeSummary.plannedKg > 0 ? kg(routeSummary.plannedKg) : "—"
+            )}</strong></span>
+          </div>
+          <div class="sector-summary-grid" style="grid-template-columns: repeat(${Math.max(1, Math.min(5, routeSummary.items.length))}, 1fr)">
+            ${routeSummary.items
+              .map(
+                item => `
+              <div class="sector-sum-cell ${item.producedKg > 0 ? "has-prod" : ""}">
+                <small>${escapeHtml(item.label.toUpperCase())}</small>
+                <strong>${item.producedKg > 0 ? escapeHtml(kg(item.producedKg)) : "0,0 kg"}</strong>
+                <div class="sector-sum-meta">
+                  <span>${routeSummary.plannedKg > 0 ? `${item.pct}%` : "—"}</span>
+                  <span>·</span>
+                  <span>${escapeHtml(item.countLabel)}: <b>${item.bobinasCount}</b></span>
+                </div>
+              </div>`
+              )
+              .join("")}
+          </div>
+        </section>`
+          : "";
+
+      const conferenceRowCount = sec === "CORTE" ? 9 : sec === "EXTRUSÃO" ? 4 : 3;
+      const conferenceRowsHtml = Array.from({ length: conferenceRowCount })
+        .map(() => `<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>`)
+        .join("");
 
       return `
       <article class="op-page ${sectorClass} ${idx < sectorsToPrint.length - 1 ? "break-after" : ""}">
@@ -425,6 +507,8 @@ export async function printOpTechnicalSheets(options: {
         </div>
 
         ${sectorBody}
+        ${corteDrawingHtml}
+        ${corteResumoSetoresHtml}
 
         <section class="block conference-block">
           <div class="block-head">
@@ -443,58 +527,10 @@ export async function printOpTechnicalSheets(options: {
               </tr>
             </thead>
             <tbody>
-              <tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
-              <tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
-              <tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>
+              ${conferenceRowsHtml}
             </tbody>
           </table>
         </section>
-        ${
-          sec === "EXTRUSÃO"
-            ? `
-        <section class="block drawing-block">
-          <div class="block-head">
-            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DA BOBINA (EXTRUSÃO)</h3>
-            <span>Planta CAD · Preto e Branco</span>
-          </div>
-          <div class="drawing-canvas">
-            ${buildExtrusaoTechnicalSvg(
-              {
-                descricaoItem: order.descricaoItem,
-                material: order.material,
-                observacaoPedido: order.observacao,
-                extrusao: order.fichaSetores?.extrusao,
-              },
-              `ext-print-${idx}`
-            )}
-          </div>
-        </section>`
-            : ""
-        }
-        ${
-          sec === "CORTE"
-            ? `
-        <section class="block drawing-block">
-          <div class="block-head">
-            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DA EMBALAGEM</h3>
-            <span>Planta CAD · Preto e Branco</span>
-          </div>
-          <div class="drawing-canvas">
-            ${buildPackagingTechnicalSvg(
-              {
-                descricaoItem: order.descricaoItem,
-                medidasSaco: order.fichaSetores?.corte?.medidasSaco,
-                tipoSolda: order.fichaSetores?.corte?.tipoSolda,
-                picoteOuFuro: order.fichaSetores?.corte?.picoteOuFuro,
-                observacoes: order.fichaSetores?.corte?.observacoes || order.observacao,
-                espessuraFallbackMicras: order.fichaSetores?.extrusao?.espessuraMicras,
-              },
-              `print-${idx}`
-            )}
-          </div>
-        </section>`
-            : ""
-        }
 
         <footer class="op-footer">
           <span>Painel Forpack Guaiúba · Emitido em ${escapeHtml(nowStr)}${
@@ -586,12 +622,29 @@ export async function printOpTechnicalSheets(options: {
     .drawing-canvas { height: 178px; min-height: 170px; max-height: 190px; padding: 4px 8px; background: #fff; display: flex; align-items: center; justify-content: center; overflow: hidden; }
     .drawing-canvas svg { width: 100%; height: 100%; display: block; }
     .op-page.sector-extrusao { gap: 7px; }
+    .op-page.sector-extrusao .drawing-canvas { height: 172px; min-height: 170px; max-height: 185px; }
     .op-page.sector-extrusao .spec-cell { padding: 5px 8px; }
     .op-page.sector-extrusao .data-table th, .op-page.sector-extrusao .data-table td { padding: 3.5px 7px; }
     .op-page.sector-extrusao .layer-subhead td { background: #f1f5f9; font-size: 9px; color: #0f172a; padding: 3px 7px; }
     .op-page.sector-extrusao .layer-subhead span { color: #475569; font-weight: 600; }
     .op-page.sector-extrusao .obs-box { padding: 7px 9px; min-height: 36px; }
+    .op-page.sector-extrusao .conference-block { break-inside: avoid; page-break-inside: avoid; }
     .op-page.sector-extrusao .sign-table td { height: 19px; }
+    .op-page.sector-corte { gap: 7px; }
+    .op-page.sector-corte .drawing-canvas { height: 174px; min-height: 170px; max-height: 185px; }
+    .sector-summary-block { break-inside: avoid; page-break-inside: avoid; }
+    .sector-summary-grid { display: grid; }
+    .sector-sum-cell { padding: 5px 8px; border-right: 1px solid #cbd5e1; text-align: center; background: #fff; color: #64748b; }
+    .sector-sum-cell:last-child { border-right: 0; }
+    .sector-sum-cell.has-prod { background: #f8fafc; color: #0f172a; }
+    .sector-sum-cell small { display: block; font-size: 7.5px; font-weight: 800; letter-spacing: 0.04em; color: #475569; }
+    .sector-sum-cell strong { display: block; font-size: 12px; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; color: #0f172a; }
+    .sector-sum-cell:not(.has-prod) strong { color: #64748b; font-weight: 700; }
+    .sector-sum-meta { margin-top: 2px; font-size: 8.5px; display: flex; align-items: center; justify-content: center; gap: 4px; font-variant-numeric: tabular-nums; }
+    .sector-sum-meta b { color: #0f172a; }
+    .op-page.sector-corte .conference-block { break-inside: avoid; page-break-inside: avoid; }
+    .op-page.sector-corte .sign-table th { padding: 4.5px 8px; }
+    .op-page.sector-corte .sign-table td { height: 21px; padding: 2.5px 8px; }
     .op-footer { margin-top: auto; padding-top: 6px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 8.5px; color: #64748b; }
   </style>
 </head>

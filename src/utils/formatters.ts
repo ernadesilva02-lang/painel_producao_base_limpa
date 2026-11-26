@@ -226,6 +226,142 @@ export function getOrderSectorBreakdown(
   };
 }
 
+export interface OrderRouteSectorSummaryItem {
+  sector: string;
+  label: string;
+  producedKg: number;
+  pct: number;
+  bobinasCount: number;
+  countLabel: "Bobinas" | "Volumes";
+}
+
+function normalizeRouteSectorName(raw?: string | null): string {
+  const s = String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .trim();
+  if (s.includes("EXTRUS")) return "EXTRUSÃO";
+  if (s.includes("IMPRESS")) return "IMPRESSÃO";
+  if (s.includes("LAMIN")) return "LAMINAÇÃO";
+  if (s.includes("REBOB")) return "REBOBINADEIRA";
+  if (s.includes("CORTE") || s.includes("SOLDA")) return "CORTE";
+  return String(raw || "").toUpperCase().trim();
+}
+
+function routeSectorDisplayLabel(sector: string): string {
+  switch (sector) {
+    case "EXTRUSÃO":
+      return "Extrusão";
+    case "LAMINAÇÃO":
+      return "Laminação";
+    case "IMPRESSÃO":
+      return "Impressão";
+    case "REBOBINADEIRA":
+      return "Rebobinadeira";
+    case "CORTE":
+      return "Corte / Solda";
+    default:
+      return sector;
+  }
+}
+
+/**
+ * Consolida peso produzido (kg), percentual em relação ao pedido e contagem de bobinas/volumes
+ * respeitando a rota de setores configurada na OP.
+ */
+export function getOrderRouteSectorSummary(
+  order: Order,
+  route: string[],
+  records: Production[] = [],
+  machines: Machine[] = [],
+  totals?: Map<string, Totals>,
+  paletes: PaleteRomaneio[] = []
+): {
+  plannedKg: number;
+  items: OrderRouteSectorSummaryItem[];
+} {
+  const plannedKg = number(order.quantidade);
+
+  const cleanIdent = (val: unknown) =>
+    String(val ?? "")
+      .replace(/^OP\s*[#:-]?\s*/i, "")
+      .replace(/^PED\s*#?/i, "")
+      .trim()
+      .toLowerCase();
+
+  const orderIdents = new Set(
+    [order.id, order.numeroOp, order.numeroPedido].map(cleanIdent).filter(Boolean)
+  );
+
+  const matchesOrder = (candidate: unknown): boolean => {
+    const c = cleanIdent(candidate);
+    return Boolean(c && orderIdents.has(c));
+  };
+
+  const machineSectorMap = new Map<string, string>();
+  machines.forEach(m => {
+    const sec = normalizeRouteSectorName(m.setor);
+    if (m.id) machineSectorMap.set(String(m.id).toUpperCase(), sec);
+    if (m.name) machineSectorMap.set(String(m.name).toUpperCase(), sec);
+  });
+
+  // Paletes da OP (prioriza fechados; usa abertos com volumes apenas se não houver fechados no setor)
+  const orderPaletes = paletes.filter(
+    p =>
+      p.status !== "CANCELADO" &&
+      (matchesOrder(p.opId) || matchesOrder(p.numeroOp) || matchesOrder(p.numeroPedido))
+  );
+
+  const orderRecords = records.filter(r => matchesOrder(r.idPedido));
+
+  const items: OrderRouteSectorSummaryItem[] = route.map(rawSector => {
+    const sector = normalizeRouteSectorName(rawSector);
+    const producedKg = getOrderSectorTotal(order, sector, totals, records, machines);
+    const pct = plannedKg > 0 ? Math.round((producedKg / plannedKg) * 100) : 0;
+
+    const sectorPaletes = orderPaletes.filter(p => {
+      const palSector =
+        normalizeRouteSectorName(p.setor) ||
+        machineSectorMap.get(String(p.maquinaId || "").toUpperCase()) ||
+        "";
+      return palSector === sector;
+    });
+
+    const closedPaletes = sectorPaletes.filter(p => p.status === "FECHADO");
+    const paletesToCount = closedPaletes.length > 0 ? closedPaletes : sectorPaletes;
+    let bobinasCount = paletesToCount.reduce(
+      (sum, p) => sum + (Number(p.totalVolumes) || p.itens?.length || 0),
+      0
+    );
+
+    if (bobinasCount === 0) {
+      const sectorRecs = orderRecords.filter(r => {
+        const recSec = machineSectorMap.get(String(r.maquinaId || "").toUpperCase()) || "";
+        return recSec === sector;
+      });
+      bobinasCount = sectorRecs.reduce((sum, r) => {
+        const desc = String(r.descricaoItem || "");
+        const m = desc.match(/Palete\s+[^:]+:\s*(\d+)\s*(?:bobinas?|volumes?)/i);
+        if (m) return sum + (parseInt(m[1], 10) || 0);
+        if (r.bobinaWipOrigem) return sum + 1;
+        return sum;
+      }, 0);
+    }
+
+    return {
+      sector,
+      label: routeSectorDisplayLabel(sector),
+      producedKg,
+      pct,
+      bobinasCount,
+      countLabel: sector === "CORTE" ? "Volumes" : "Bobinas",
+    };
+  });
+
+  return { plannedKg, items };
+}
+
 /**
  * Localiza com precisão cirúrgica a Ordem de Produção (OP) vinculada a um Palete / Romaneio.
  * - Evita comparações de campos vazios/undefined (que causavam falsos positivos com a 1ª OP da lista).
@@ -407,8 +543,8 @@ export function findOrderForRecord(
     }
   }
 
-  // 5. Match por Cliente e Descrição do Item gravados no próprio apontamento
-  if (record.cliente && record.descricaoItem) {
+  // 5. Match por Cliente e Descrição do Item apenas se o registro não tiver idPedido explícito
+  if (!targetId && record.cliente && record.descricaoItem) {
     const cTarget = record.cliente.trim().toLowerCase();
     const dTarget = record.descricaoItem.trim().toLowerCase();
     const matchClientItem = orders.find(
@@ -419,8 +555,8 @@ export function findOrderForRecord(
     if (matchClientItem) return matchClientItem;
   }
 
-  // 6. Match por Cliente se cliente for representativo
-  if (record.cliente && record.cliente.length > 3 && record.cliente.trim() !== "FORPACK CLIENTE") {
+  // 6. Match por Cliente apenas se o registro não tiver idPedido explícito
+  if (!targetId && record.cliente && record.cliente.length > 3 && record.cliente.trim() !== "FORPACK CLIENTE") {
     const cTarget = record.cliente.trim().toLowerCase();
     const matchClient = orders.find(
       (o) =>

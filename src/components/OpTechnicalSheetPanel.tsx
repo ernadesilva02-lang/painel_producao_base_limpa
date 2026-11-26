@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  BarChart2,
   CheckCircle2,
   Copy,
   FileCheck2,
@@ -27,9 +28,13 @@ import {
   OpRevisaoSnapshot,
   OpTratamentoTipo,
   Order,
+  PaleteRomaneio,
+  Production,
   SECTORS,
   Sector,
+  Totals,
 } from "../types/forpack";
+import { getOrderRouteSectorSummary, kg } from "../utils/formatters";
 import { ResolvedPermissions } from "../services/accessControl";
 import {
   CORTE_EXTRUSAO_LABELS,
@@ -60,6 +65,9 @@ interface OpTechnicalSheetPanelProps {
   machines: Machine[];
   fichasBom: FichaTecnica[];
   insumos: Insumo[];
+  records?: Production[];
+  totals?: Map<string, Totals>;
+  paletes?: PaleteRomaneio[];
   permissions: ResolvedPermissions;
   userDisplayName: string;
   focusSector?: Sector;
@@ -74,6 +82,9 @@ export function OpTechnicalSheetPanel({
   machines,
   fichasBom,
   insumos,
+  records = [],
+  totals,
+  paletes = [],
   permissions,
   userDisplayName,
   focusSector,
@@ -474,6 +485,9 @@ export function OpTechnicalSheetPanel({
         machines,
         mode,
         hideFormulationPct: hidePct,
+        records,
+        totals,
+        paletes,
       });
     } catch (err) {
       onShowNotice?.(err instanceof Error ? err.message : "Erro ao gerar impressão da OP.", true);
@@ -485,6 +499,11 @@ export function OpTechnicalSheetPanel({
   const routeSectors = draftFicha.setoresRota?.length
     ? draftFicha.setoresRota
     : getDefaultRotaByCategory(order.categoriaProduto);
+
+  const corteRouteSummary = useMemo(
+    () => getOrderRouteSectorSummary(order, routeSectors, records, machines, totals, paletes),
+    [order, routeSectors, records, machines, totals, paletes]
+  );
 
   // Setores visíveis nas abas: operador de setor vê a rota ou foco do seu setor
   const visibleSectorTabs: Sector[] = isSectorOnly && focusSector
@@ -1663,6 +1682,51 @@ export function OpTechnicalSheetPanel({
               observacoes={draftFicha.corte?.observacoes || order.observacao}
               espessuraFallbackMicras={draftFicha.extrusao?.espessuraMicras}
             />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                <BarChart2 className="w-3.5 h-3.5 text-blue-600" />
+                <span>Resumo Produzido nos Setores (Rota da OP)</span>
+              </div>
+              {corteRouteSummary.plannedKg > 0 && (
+                <span className="text-[11px] text-slate-500 font-mono">
+                  Pedido: <strong className="text-slate-800">{kg(corteRouteSummary.plannedKg)}</strong>
+                </span>
+              )}
+            </div>
+            <div
+              className="grid gap-2"
+              style={{
+                gridTemplateColumns: `repeat(${Math.max(1, Math.min(5, corteRouteSummary.items.length))}, minmax(0, 1fr))`,
+              }}
+            >
+              {corteRouteSummary.items.map(item => (
+                <div
+                  key={item.sector}
+                  className={`p-2 rounded-lg border text-center ${
+                    item.producedKg > 0
+                      ? "bg-amber-50/70 border-amber-200 text-slate-900"
+                      : "bg-slate-50 border-slate-200 text-slate-500"
+                  }`}
+                >
+                  <div className="text-[11px] font-bold truncate">{item.label}</div>
+                  <div className="font-mono font-bold text-xs text-slate-900 mt-0.5 tabular-nums">
+                    {item.producedKg > 0 ? kg(item.producedKg) : "0,0 kg"}
+                  </div>
+                  <div className="text-[10px] font-semibold mt-0.5 tabular-nums">
+                    <span className={item.pct >= 100 ? "text-emerald-700 font-bold" : ""}>
+                      {corteRouteSummary.plannedKg > 0 ? `${item.pct}%` : "—"}
+                    </span>
+                    <span className="mx-1 text-slate-400">·</span>
+                    <span>
+                      {item.countLabel}: <strong className="text-slate-800">{item.bobinasCount}</strong>
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}

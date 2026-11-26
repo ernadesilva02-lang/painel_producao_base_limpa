@@ -1731,6 +1731,9 @@ export default function App() {
                 machines={data.machines}
                 fichasBom={fichasBom}
                 insumos={insumosList}
+                records={data.records}
+                totals={data.totals}
+                paletes={data.paletes}
                 permissions={permissions}
                 userDisplayName={session.user.name || session.user.email}
                 focusSector={drawerFocusSector}
