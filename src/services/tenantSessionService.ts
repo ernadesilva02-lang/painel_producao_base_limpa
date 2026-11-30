@@ -13,6 +13,7 @@ import {
   applyTenantBranding,
   DEFAULT_TENANT_BRANDING,
   getActiveTenantBranding,
+  resetBrandingToPlatformLogin,
   setActiveTenantDbId,
 } from "./tenantService";
 import { isSandboxMode } from "./demoSandbox";
@@ -309,6 +310,7 @@ export function switchActiveTenant(tenantId: string): TenantMembership | null {
 
 export function clearTenantSession(): void {
   setActiveTenantDbId(null);
+  resetBrandingToPlatformLogin();
   currentContext = { ...EMPTY_CONTEXT };
   notifyContextListeners();
 }

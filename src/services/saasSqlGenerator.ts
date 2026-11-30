@@ -329,6 +329,23 @@ BEGIN
     CREATE INDEX IF NOT EXISTS idx_pedidos_op_tenant ON public.pedidos_op (tenant_id, status_producao);
   END IF;
 
+  -- apontamentos_producao
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'apontamentos_producao') THEN
+    ALTER TABLE public.apontamentos_producao ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES public.tenants(id);
+    UPDATE public.apontamentos_producao SET tenant_id = v_anchor_id WHERE tenant_id IS NULL;
+    ALTER TABLE public.apontamentos_producao ALTER COLUMN tenant_id SET NOT NULL;
+    ALTER TABLE public.apontamentos_producao ALTER COLUMN tenant_id SET DEFAULT public.default_current_tenant_id();
+    CREATE INDEX IF NOT EXISTS idx_apontamentos_tenant_op ON public.apontamentos_producao (tenant_id, op_id);
+  END IF;
+
+  -- cadastros_apoio
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'cadastros_apoio') THEN
+    ALTER TABLE public.cadastros_apoio ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES public.tenants(id);
+    UPDATE public.cadastros_apoio SET tenant_id = v_anchor_id WHERE tenant_id IS NULL;
+    ALTER TABLE public.cadastros_apoio ALTER COLUMN tenant_id SET NOT NULL;
+    ALTER TABLE public.cadastros_apoio ALTER COLUMN tenant_id SET DEFAULT public.default_current_tenant_id();
+  END IF;
+
   -- estoque_semiacabados (WIP)
   IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'estoque_semiacabados') THEN
     ALTER TABLE public.estoque_semiacabados ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES public.tenants(id);
@@ -349,6 +366,26 @@ BEGIN
 END $$;
 
 -- 5. ATIVAR ROW-LEVEL SECURITY (RLS) ESTRITO POR FÁBRICA
+-- Remove políticas legadas permissivas (USING true) para impedir vazamento entre fábricas ou para anônimos
+DO $$
+DECLARE
+  v_pol RECORD;
+BEGIN
+  FOR v_pol IN
+    SELECT schemaname, tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN (
+        'app_storage', 'maquinas', 'insumos', 'custos_setor_config',
+        'pedidos_op', 'apontamentos_producao', 'estoque_semiacabados',
+        'estoque_movimentacoes', 'cadastros_apoio'
+      )
+      AND policyname NOT LIKE 'rls_%'
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I', v_pol.policyname, v_pol.schemaname, v_pol.tablename);
+  END LOOP;
+END $$;
+
 ALTER TABLE public.tenants ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tenant_members ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tenant_subscriptions ENABLE ROW LEVEL SECURITY;
@@ -430,6 +467,27 @@ CREATE POLICY rls_pedidos_op_tenant ON public.pedidos_op
   FOR ALL TO authenticated
   USING (tenant_id IN (SELECT public.current_tenant_ids()))
   WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'apontamentos_producao') THEN
+    ALTER TABLE public.apontamentos_producao ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS rls_apontamentos_tenant ON public.apontamentos_producao;
+    CREATE POLICY rls_apontamentos_tenant ON public.apontamentos_producao
+      FOR ALL TO authenticated
+      USING (tenant_id IN (SELECT public.current_tenant_ids()))
+      WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'cadastros_apoio') THEN
+    ALTER TABLE public.cadastros_apoio ENABLE ROW LEVEL SECURITY;
+    DROP POLICY IF EXISTS rls_cadastros_apoio_tenant ON public.cadastros_apoio;
+    CREATE POLICY rls_cadastros_apoio_tenant ON public.cadastros_apoio
+      FOR ALL TO authenticated
+      USING (tenant_id IN (SELECT public.current_tenant_ids()))
+      WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+  END IF;
+END $$;
 
 DROP POLICY IF EXISTS rls_wip_tenant ON public.estoque_semiacabados;
 CREATE POLICY rls_wip_tenant ON public.estoque_semiacabados

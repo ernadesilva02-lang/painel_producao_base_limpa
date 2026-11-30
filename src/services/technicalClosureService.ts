@@ -8,14 +8,14 @@ import {
   BaixaInsumoMultipla,
 } from "../types/forpack";
 import {
-  SUPABASE_URL,
-  getAuthHeaders,
   saveOrder,
   loadInsumos,
+  saveInsumo,
   loadBobinasWIP,
   updateStatusBobinaWIP,
   saveBobinaWIP,
   saveMovimentacaoEstoque,
+  syncOrderClosureRelational,
 } from "./supabaseApi";
 
 export interface TechnicalClosureInput {
@@ -163,90 +163,19 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
   // 2. Salva o pedido no app_storage
   await saveOrder(updatedOrder, input.updatedAtSource);
 
-  // 3. Sincroniza diretamente na tabela pedidos_op se existir
-  try {
-    await fetch(`${SUPABASE_URL}/rest/v1/pedidos_op?id=eq.${encodeURIComponent(order.id)}`, {
-      method: "PATCH",
-      headers: getAuthHeaders({
-        "Content-Type": "application/json",
-      }),
-      body: JSON.stringify({
-        status_producao: "FINALIZADO",
-        data_conclusao: now,
-        fechamento: snapshot,
-      }),
-    });
-  } catch (syncErr) {
-    console.warn("Aviso ao sincronizar pedidos_op:", syncErr);
-  }
+  // 3. Sincroniza diretamente na tabela pedidos_op se existir (ignora em Sandbox Demo)
+  await syncOrderClosureRelational(order.id, snapshot, now);
 
   // 4. Baixa de estoque da Matéria-Prima (múltipla pela formulação ou única fallback)
   if (input.darBaixaInsumo && input.baixasMultiplas && input.baixasMultiplas.length > 0) {
+    const insumosAtuais = await loadInsumos().catch(() => [] as Insumo[]);
     for (const item of input.baixasMultiplas) {
       if (!item.insumoId || item.quantidadeKg <= 0) continue;
       try {
-        const insumoRes = await fetch(
-          `${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(item.insumoId)}&select=*`,
-          { headers: getAuthHeaders() }
-        );
-        if (insumoRes.ok) {
-          const insumoData = await insumoRes.json();
-          if (insumoData.length > 0) {
-            const insumo = insumoData[0] as Insumo;
-            const novoSaldo = Math.max(0, Math.round((insumo.estoque_atual - item.quantidadeKg) * 100) / 100);
-            await fetch(`${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(item.insumoId)}`, {
-              method: "PATCH",
-              headers: getAuthHeaders({ "Content-Type": "application/json" }),
-              body: JSON.stringify({
-                estoque_atual: novoSaldo,
-                updated_at: new Date().toISOString(),
-              }),
-            });
-
-            await saveMovimentacaoEstoque({
-              tipo_movimento: "CONSUMO_OP",
-              tipo_item: "INSUMO",
-              item_id: insumo.id,
-              op_id: order.id,
-              setor: "EXTRUSÃO",
-              quantidade: item.quantidadeKg,
-              custo_unitario: insumo.custo_unitario_medio,
-              documento_referencia: `FECHAMENTO OP ${opLabel}`,
-              observacao: `Baixa automática pela formulação (${item.percentual}%) no fechamento da OP. Cliente: ${order.cliente}`,
-            });
-          }
-        }
-      } catch (errBaixa) {
-        console.error(`Erro na baixa do insumo ${item.insumoNome}:`, errBaixa);
-      }
-    }
-  } else if (input.darBaixaInsumo && input.insumoId && input.quantidadeBaixaKg > 0) {
-    try {
-      const insumoRes = await fetch(
-        `${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(input.insumoId)}&select=*`,
-        {
-          headers: getAuthHeaders(),
-        }
-      );
-      if (insumoRes.ok) {
-        const insumoData = await insumoRes.json();
-        if (insumoData.length > 0) {
-          const insumo = insumoData[0] as Insumo;
-          const novoSaldo = Math.max(0, insumo.estoque_atual - input.quantidadeBaixaKg);
-
-          await fetch(
-            `${SUPABASE_URL}/rest/v1/insumos?id=eq.${encodeURIComponent(input.insumoId)}`,
-            {
-              method: "PATCH",
-              headers: getAuthHeaders({
-                "Content-Type": "application/json",
-              }),
-              body: JSON.stringify({
-                estoque_atual: novoSaldo,
-                updated_at: new Date().toISOString(),
-              }),
-            }
-          );
+        const insumo = insumosAtuais.find((i) => i.id === item.insumoId);
+        if (insumo) {
+          const novoSaldo = Math.max(0, Math.round((insumo.estoque_atual - item.quantidadeKg) * 100) / 100);
+          await saveInsumo({ id: insumo.id, estoque_atual: novoSaldo });
 
           await saveMovimentacaoEstoque({
             tipo_movimento: "CONSUMO_OP",
@@ -254,12 +183,35 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
             item_id: insumo.id,
             op_id: order.id,
             setor: "EXTRUSÃO",
-            quantidade: input.quantidadeBaixaKg,
+            quantidade: item.quantidadeKg,
             custo_unitario: insumo.custo_unitario_medio,
             documento_referencia: `FECHAMENTO OP ${opLabel}`,
-            observacao: `Baixa automática de matéria-prima no fechamento da OP. Cliente: ${order.cliente}`,
+            observacao: `Baixa automática pela formulação (${item.percentual}%) no fechamento da OP. Cliente: ${order.cliente}`,
           });
         }
+      } catch (errBaixa) {
+        console.error(`Erro na baixa do insumo ${item.insumoNome}:`, errBaixa);
+      }
+    }
+  } else if (input.darBaixaInsumo && input.insumoId && input.quantidadeBaixaKg > 0) {
+    try {
+      const insumosAtuais = await loadInsumos().catch(() => [] as Insumo[]);
+      const insumo = insumosAtuais.find((i) => i.id === input.insumoId);
+      if (insumo) {
+        const novoSaldo = Math.max(0, insumo.estoque_atual - input.quantidadeBaixaKg);
+        await saveInsumo({ id: insumo.id, estoque_atual: novoSaldo });
+
+        await saveMovimentacaoEstoque({
+          tipo_movimento: "CONSUMO_OP",
+          tipo_item: "INSUMO",
+          item_id: insumo.id,
+          op_id: order.id,
+          setor: "EXTRUSÃO",
+          quantidade: input.quantidadeBaixaKg,
+          custo_unitario: insumo.custo_unitario_medio,
+          documento_referencia: `FECHAMENTO OP ${opLabel}`,
+          observacao: `Baixa automática de matéria-prima no fechamento da OP. Cliente: ${order.cliente}`,
+        });
       }
     } catch (errBaixa) {
       console.error("Erro na baixa de insumo:", errBaixa);

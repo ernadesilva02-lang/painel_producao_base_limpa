@@ -72,6 +72,26 @@ export const SAAS_PLANS: Record<SaasPlanId, SaasPlanDefinition> = {
   },
 };
 
+export const SAAS_PLATFORM_BRANDING: TenantBranding = {
+  tenantId: "platform-saas",
+  slug: "plataforma",
+  nomeFantasia: "FLEXMES",
+  subtitulo: "GESTÃO INDUSTRIAL · EMBALAGENS",
+  sigla: "FM",
+  marcaEtiqueta: "FLEXMES",
+  razaoSocial: "FLEXMES PLATAFORMA INDUSTRIAL SAAS",
+  cnpj: "",
+  endereco: "",
+  cidadeUf: "",
+  telefone: "",
+  emailContato: "",
+  logoDataUrl: "",
+  corPrimaria: "#1685ff",
+  corSidebar: "#090f1d",
+  setoresAtivos: [...SECTORS],
+  onboardingConcluido: true,
+};
+
 export const DEFAULT_TENANT_BRANDING: TenantBranding = {
   tenantId: "forpack-matriz",
   slug: "forpack",
@@ -92,18 +112,52 @@ export const DEFAULT_TENANT_BRANDING: TenantBranding = {
   onboardingConcluido: true,
 };
 
-let activeBranding: TenantBranding = loadCachedTenantBranding();
+let activeBranding: TenantBranding = { ...SAAS_PLATFORM_BRANDING };
 const brandingListeners = new Set<(b: TenantBranding) => void>();
 
-function loadCachedTenantBranding(): TenantBranding {
-  try {
-    const raw = localStorage.getItem(LOCAL_ACTIVE_TENANT_KEY);
-    if (!raw) return { ...DEFAULT_TENANT_BRANDING };
-    const parsed = JSON.parse(raw) as Partial<TenantBranding>;
-    return normalizeTenantBranding(parsed);
-  } catch {
-    return { ...DEFAULT_TENANT_BRANDING };
+export function getLoginScreenBranding(): TenantBranding {
+  if (typeof window !== "undefined") {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const requestedSlug = (params.get("empresa") || params.get("tenant") || "")
+        .trim()
+        .toLowerCase();
+      if (requestedSlug) {
+        const raw = localStorage.getItem(LOCAL_ACTIVE_TENANT_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<TenantBranding>;
+          if ((parsed.slug || "").trim().toLowerCase() === requestedSlug) {
+            return normalizeTenantBranding(parsed, SAAS_PLATFORM_BRANDING);
+          }
+        }
+      }
+    } catch {
+      /* fallback neutro */
+    }
   }
+  return { ...SAAS_PLATFORM_BRANDING };
+}
+
+export function resetBrandingToPlatformLogin(): void {
+  activeBranding = { ...SAAS_PLATFORM_BRANDING };
+  try {
+    localStorage.removeItem(LOCAL_ACTIVE_TENANT_KEY);
+  } catch {
+    /* localStorage indisponível */
+  }
+  if (typeof document !== "undefined") {
+    document.title = `${SAAS_PLATFORM_BRANDING.nomeFantasia} · Gestão Industrial SaaS`;
+    const root = document.documentElement;
+    root.style.setProperty("--brand-accent", SAAS_PLATFORM_BRANDING.corPrimaria);
+    root.style.setProperty("--bg-sidebar", SAAS_PLATFORM_BRANDING.corSidebar);
+  }
+  brandingListeners.forEach((cb) => {
+    try {
+      cb(activeBranding);
+    } catch {
+      /* ignora erro individual */
+    }
+  });
 }
 
 export function normalizeTenantBranding(

@@ -97,6 +97,7 @@ import {
   formatTenantHeaderIdentity,
   getActiveTenantBranding,
   onTenantBrandingChange,
+  resetBrandingToPlatformLogin,
   SAAS_TENANTS_STORAGE_KEY,
   TENANT_BRANDING_STORAGE_KEY,
 } from "./services/tenantService";
@@ -272,6 +273,8 @@ export default function App() {
         if (parsedBrand) {
           applyTenantBranding(parsedBrand, { persistLocal: !isSandboxMode() });
         }
+      } else if (!multiActive && !isSandboxMode() && getActiveTenantBranding().slug === "plataforma") {
+        applyTenantBranding(DEFAULT_TENANT_BRANDING, { persistLocal: false });
       }
       setInsumosList(loadedInsumos);
       setHasLoadedOnce(true);
@@ -521,7 +524,7 @@ export default function App() {
 
   function handleExitSandbox() {
     exitSandboxMode();
-    applyTenantBranding(DEFAULT_TENANT_BRANDING);
+    resetBrandingToPlatformLogin();
     setSelected(null);
     void signOut();
   }

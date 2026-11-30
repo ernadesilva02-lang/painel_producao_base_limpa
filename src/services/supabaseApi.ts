@@ -17,6 +17,7 @@ import {
   MovimentacaoEstoque,
   PaleteRomaneio,
   UserAccessProfile,
+  ClosureSnapshot,
 } from "../types/forpack";
 import { SaasTenantRecord, TenantBranding } from "../types/saas";
 import { getSandboxDatabase } from "./demoSandbox";
@@ -256,7 +257,7 @@ const STORAGE = "app_storage";
 const STORAGE_COLS = "key,value,updated_at";
 const keyEq = (key: string) => `key=eq.${encodeURIComponent(key)}`;
 
-function tenantFilter(): string {
+export function tenantFilter(): string {
   const tid = getActiveTenantDbId();
   return tid ? `&tenant_id=eq.${encodeURIComponent(tid)}` : "";
 }
@@ -293,6 +294,14 @@ export async function readStorageJson<T>(key: string): Promise<T | null> {
   } catch {
     throw new ApiError("O dado salvo está corrompido.", 0, key);
   }
+}
+
+export async function saveStorageJson(
+  key: string,
+  payload: unknown,
+  failMessage = "Não foi possível salvar os dados no banco."
+): Promise<WriteResult> {
+  return writeStorage(key, payload, undefined, failMessage);
 }
 
 /**
@@ -891,6 +900,26 @@ export async function ensureOpInPedidosOp(
   } catch (err) {
     console.warn("Aviso ao sincronizar OP para pedidos_op:", err);
     return false;
+  }
+}
+
+export async function syncOrderClosureRelational(
+  orderId: string,
+  snapshot: ClosureSnapshot,
+  dataConclusao: string
+): Promise<void> {
+  if (!orderId || getSandboxDatabase()) return;
+  try {
+    await rest(`pedidos_op?id=eq.${encodeURIComponent(orderId)}${tenantFilter()}`, {
+      method: "PATCH",
+      body: {
+        status_producao: "FINALIZADO",
+        data_conclusao: dataConclusao,
+        fechamento: snapshot,
+      },
+    });
+  } catch (err) {
+    console.warn("Aviso ao sincronizar pedidos_op:", err);
   }
 }
 

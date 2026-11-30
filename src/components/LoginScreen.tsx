@@ -12,7 +12,7 @@ import {
   FlaskConical,
 } from "lucide-react";
 import { signInWithPassword, AuthSession } from "../services/authService";
-import { getActiveTenantBranding } from "../services/tenantService";
+import { getLoginScreenBranding } from "../services/tenantService";
 
 export function LoginScreen({
   onLoginSuccess,
@@ -21,7 +21,7 @@ export function LoginScreen({
   onLoginSuccess: (session: AuthSession) => void;
   onEnterSandbox?: () => void;
 }) {
-  const brand = getActiveTenantBranding();
+  const brand = getLoginScreenBranding();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);

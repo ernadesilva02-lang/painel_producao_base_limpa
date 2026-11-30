@@ -14,10 +14,15 @@ import {
   getAuthHeaders,
   loadCustosSetor,
   loadInsumos,
+  loadRows,
   DEFAULT_CUSTOS_SETORES,
   readStorageJson,
+  saveStorageJson,
   getDataSourceFlags,
+  tenantFilter,
 } from "./supabaseApi";
+import { getSandboxDatabase } from "./demoSandbox";
+import { getActiveTenantBranding, getActiveTenantDbId } from "./tenantService";
 import { getOrderFormulationCostPerKg } from "./opTechnicalSheetService";
 import { number } from "../utils/formatters";
 
@@ -160,19 +165,7 @@ export async function saveOpSellingPrice(opId: string, precoVendaKg: number): Pr
     delete atual[opId];
   }
 
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/app_storage?on_conflict=key&select=key,value,updated_at`, {
-    method: "POST",
-    headers: getAuthHeaders({
-      "Content-Type": "application/json",
-      Prefer: "resolution=merge-duplicates,return=representation",
-    }),
-    body: JSON.stringify({
-      key: PRICING_KEY,
-      value: JSON.stringify(atual),
-      updated_at: new Date().toISOString(),
-    }),
-  });
-  if (!res.ok) throw new Error("Não foi possível salvar o preço de venda.");
+  await saveStorageJson(PRICING_KEY, atual, "Não foi possível salvar o preço de venda.");
 }
 
 // ============================================================================
@@ -495,13 +488,36 @@ export interface LoadAllOpFinancialsOptions {
   forceFetchStorage?: boolean;
 }
 
+async function fetchTenantApontamentosHistorico(): Promise<ApontamentoRaw[]> {
+  if (getSandboxDatabase()) return [];
+  const basePath =
+    "apontamentos_producao?select=id,op_id,setor,maquina_id,qtd_produzida_kg,aparas_kg,picote_kg,horas_trabalhadas,material,cliente,descricao_item,data_producao&order=id.asc";
+  const tid = getActiveTenantDbId();
+  if (!tid) {
+    return fetchAllRows<ApontamentoRaw>(basePath);
+  }
+  try {
+    return await fetchAllRows<ApontamentoRaw>(`${basePath}&tenant_id=eq.${encodeURIComponent(tid)}`);
+  } catch (err) {
+    // Se apontamentos_producao ainda não recebeu coluna tenant_id no Supabase,
+    // preserva o histórico apenas para a fábrica âncora Forpack e isola 100% os demais clientes.
+    if (getActiveTenantBranding().slug === "forpack") {
+      return fetchAllRows<ApontamentoRaw>(basePath);
+    }
+    console.warn("[financialEngine] apontamentos_producao isolado para novo tenant:", err);
+    return [];
+  }
+}
+
 export async function loadAllOpFinancials(
   options: LoadAllOpFinancialsOptions = {}
 ): Promise<LoadAllOpFinancialsResult> {
   const avisos: string[] = [];
+  const inSandbox = Boolean(getSandboxDatabase());
   const needOrdersFetch = options.forceFetchStorage || !options.orders;
   const needRecordsFetch = options.forceFetchStorage || !options.records;
   const needMachinesFetch = options.forceFetchStorage || !options.machines;
+  const tf = tenantFilter();
 
   const [
     pedidosRel,
@@ -513,19 +529,21 @@ export async function loadAllOpFinancials(
     storageRecordsRows,
     storageMachinesRow,
   ] = await Promise.all([
-    fetchAllRows<PedidoOpRaw>("pedidos_op?select=*&order=id.asc").catch((err) => {
-      console.error("[financialEngine] pedidos_op:", err);
-      avisos.push("Não foi possível carregar os pedidos (pedidos_op). Os dados abaixo podem estar incompletos.");
-      return [] as PedidoOpRaw[];
-    }),
+    inSandbox
+      ? Promise.resolve([] as PedidoOpRaw[])
+      : fetchAllRows<PedidoOpRaw>(`pedidos_op?select=*${tf}&order=id.asc`).catch((err) => {
+          console.error("[financialEngine] pedidos_op:", err);
+          avisos.push("Não foi possível carregar os pedidos (pedidos_op). Os dados abaixo podem estar incompletos.");
+          return [] as PedidoOpRaw[];
+        }),
 
-    fetchAllRows<ApontamentoRaw>(
-      "apontamentos_producao?select=id,op_id,setor,maquina_id,qtd_produzida_kg,aparas_kg,picote_kg,horas_trabalhadas,material,cliente,descricao_item,data_producao&order=id.asc"
-    ).catch((err) => {
-      console.error("[financialEngine] apontamentos_producao:", err);
-      avisos.push("Não foi possível carregar os apontamentos históricos. Alguns lançamentos antigos podem faltar.");
-      return [] as ApontamentoRaw[];
-    }),
+    inSandbox
+      ? Promise.resolve([] as ApontamentoRaw[])
+      : fetchTenantApontamentosHistorico().catch((err) => {
+          console.error("[financialEngine] apontamentos_producao:", err);
+          avisos.push("Não foi possível carregar os apontamentos históricos. Alguns lançamentos antigos podem faltar.");
+          return [] as ApontamentoRaw[];
+        }),
 
     loadCustosSetor().catch(() => DEFAULT_CUSTOS_SETORES),
     loadInsumos().catch(() => [] as Insumo[]),
@@ -539,13 +557,11 @@ export async function loadAllOpFinancials(
       }),
 
     needOrdersFetch
-      ? fetchAllRows<{ key: string; value: string }>("app_storage?select=key,value&key=like.pedido%3A%25")
-          .catch(() => [] as { key: string; value: string }[])
+      ? loadRows({ prefix: "pedido:" }).catch(() => [])
       : Promise.resolve(null),
 
     needRecordsFetch
-      ? fetchAllRows<{ key: string; value: string }>("app_storage?select=key,value&key=like.record%3A%25")
-          .catch(() => [] as { key: string; value: string }[])
+      ? loadRows({ prefix: "record:" }).catch(() => [])
       : Promise.resolve(null),
 
     needMachinesFetch
