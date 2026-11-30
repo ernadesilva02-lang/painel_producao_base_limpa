@@ -2,6 +2,7 @@ import React, { useState, useMemo } from "react";
 import { History, Calendar, Clock, User, Pencil, Info, ChevronDown, ChevronUp, Trash2 } from "lucide-react";
 import { Order, Machine, Production, SECTORS, PRODUCT_CATEGORIES } from "../types/forpack";
 import { date, kg, number, inferredCategory, categoryLabel, orderBalance } from "../utils/formatters";
+import { formatTenantHeaderIdentity } from "../services/tenantService";
 
 export function EditProductionForm({
   record,
@@ -505,7 +506,7 @@ export function OrderManagement({
     const heading = printDocument.createElement("header");
     heading.className = "print-title";
     const identity = printDocument.createElement("div");
-    identity.innerHTML = "<strong>FORPACK · GUAIÚBA</strong><span>RELATÓRIO DE FECHAMENTO DE ORDEM DE PRODUÇÃO</span>";
+    identity.innerHTML = `<strong>${formatTenantHeaderIdentity()}</strong><span>RELATÓRIO DE FECHAMENTO DE ORDEM DE PRODUÇÃO</span>`;
     const op = printDocument.createElement("div");
     const opSmall = printDocument.createElement("small");
     opSmall.textContent = "OP";

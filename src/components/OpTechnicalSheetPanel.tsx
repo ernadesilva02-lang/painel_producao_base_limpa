@@ -23,6 +23,7 @@ import {
   OpExtrusaoCamadaId,
   OpExtrusoraPerfilId,
   OpFichaExtrusao,
+  OpFichaLaminacao,
   OpFichaRebobinadeira,
   OpFichaSetores,
   OpFormulacaoItem,
@@ -59,12 +60,15 @@ import { printOpTechnicalSheets } from "../services/opPrintService";
 import { PackagingTechnicalDrawing } from "./PackagingTechnicalDrawing";
 import { ExtrusaoTechnicalDrawing } from "./ExtrusaoTechnicalDrawing";
 import { RebobinadeiraTechnicalDrawing } from "./RebobinadeiraTechnicalDrawing";
+import { ImpressaoTechnicalDrawing } from "./ImpressaoTechnicalDrawing";
+import { LaminacaoTechnicalDrawing } from "./LaminacaoTechnicalDrawing";
 import { calculateExtrusaoCoilLengthM } from "../services/extrusaoDrawingSvg";
 import {
   calculateRebobinadeiraCoilMetrics,
   formatRebobinadeiraPesoMetragem,
   parseLegacyPesoOuMetragem,
 } from "../services/rebobinadeiraDrawingSvg";
+import { calculateLaminacaoLayerMetrics } from "../services/laminacaoDrawingSvg";
 
 interface OpTechnicalSheetPanelProps {
   order: Order;
@@ -296,6 +300,90 @@ export function OpTechnicalSheetPanel({
       order.categoriaProduto,
     ]
   );
+
+  const laminacaoMetrics = useMemo(
+    () =>
+      calculateLaminacaoLayerMetrics({
+        laminacao: draftFicha.laminacao,
+        extrusao,
+        impressao: draftFicha.impressao,
+        descricaoItem: order.descricaoItem,
+        material: order.material,
+        observacaoPedido: order.observacao,
+        categoriaProduto: order.categoriaProduto,
+        quantidadePedidoKg: order.quantidade,
+      }),
+    [
+      draftFicha.laminacao,
+      extrusao,
+      draftFicha.impressao,
+      order.descricaoItem,
+      order.material,
+      order.observacao,
+      order.categoriaProduto,
+      order.quantidade,
+    ]
+  );
+
+  const updateLaminacao = (patch: Partial<OpFichaLaminacao>) => {
+    const isWeightEdit = "pesoBobinaKg" in patch;
+    const isLengthEdit = "comprimentoBobinaM" in patch;
+
+    setDraftFicha(prev => {
+      const currentLam: OpFichaLaminacao = prev.laminacao || {};
+      const currentExt: OpFichaExtrusao | undefined = prev.extrusao || extrusao;
+      const currentImp = prev.impressao;
+
+      const merged: OpFichaLaminacao = {
+        ...currentLam,
+        ...patch,
+      };
+
+      const calc = calculateLaminacaoLayerMetrics({
+        laminacao: {
+          ...merged,
+          ...(isWeightEdit ? { comprimentoBobinaM: undefined } : {}),
+          ...(isLengthEdit ? { pesoBobinaKg: undefined } : {}),
+        },
+        extrusao: currentExt,
+        impressao: currentImp,
+        descricaoItem: order.descricaoItem,
+        material: order.material,
+        observacaoPedido: order.observacao,
+        categoriaProduto: order.categoriaProduto,
+        quantidadePedidoKg: order.quantidade,
+      });
+
+      if (calc.gramaturaTotalGm2 > 0) {
+        merged.gramaturaTotalGm2 = calc.gramaturaTotalGm2;
+      } else {
+        merged.gramaturaTotalGm2 = undefined;
+      }
+
+      if (isWeightEdit) {
+        if (!merged.pesoBobinaKg || merged.pesoBobinaKg <= 0) {
+          merged.comprimentoBobinaM = undefined;
+        } else if (calc.comprimentoBobinaM !== null) {
+          merged.comprimentoBobinaM = calc.comprimentoBobinaM;
+        }
+      } else if (isLengthEdit) {
+        if (!merged.comprimentoBobinaM || merged.comprimentoBobinaM <= 0) {
+          merged.pesoBobinaKg = undefined;
+        } else if (calc.pesoBobinaKg !== null) {
+          merged.pesoBobinaKg = calc.pesoBobinaKg;
+        }
+      } else if (merged.pesoBobinaKg && merged.pesoBobinaKg > 0 && calc.gramasPorMetroLinear) {
+        merged.comprimentoBobinaM = Math.round(
+          (merged.pesoBobinaKg * 1000) / calc.gramasPorMetroLinear
+        );
+      }
+
+      return {
+        ...prev,
+        laminacao: merged,
+      };
+    });
+  };
 
   const updateRebobinadeira = (patch: Partial<OpFichaRebobinadeira>) => {
     const isWeightEdit = "pesoBobinaKg" in patch;
@@ -1500,22 +1588,42 @@ export function OpTechnicalSheetPanel({
                 className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
               />
             </div>
-          </div>
-          <div>
-            <label className="block text-[11px] font-semibold text-slate-700 mb-1">Cores / Tintas</label>
-            <input
-              type="text"
-              disabled={isLocked}
-              value={draftFicha.impressao?.coresTintas ?? ""}
-              onChange={e =>
-                setDraftFicha(p => ({
-                  ...p,
-                  impressao: { ...(p.impressao || {}), coresTintas: e.target.value },
-                }))
-              }
-              placeholder="Ex.: Branco, Cyan, Magenta, Preto"
-              className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
-            />
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Tratamento Corona</label>
+              <select
+                disabled={isLocked}
+                value={draftFicha.impressao?.tratamento ?? extrusao.tratamento ?? "SEM_TRATAMENTO"}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), tratamento: e.target.value as OpTratamentoTipo },
+                  }))
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg text-slate-900"
+              >
+                {(Object.keys(TRATAMENTO_LABELS) as OpTratamentoTipo[]).map(k => (
+                  <option key={k} value={k}>
+                    {TRATAMENTO_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Cores / Tintas</label>
+              <input
+                type="text"
+                disabled={isLocked}
+                value={draftFicha.impressao?.coresTintas ?? ""}
+                onChange={e =>
+                  setDraftFicha(p => ({
+                    ...p,
+                    impressao: { ...(p.impressao || {}), coresTintas: e.target.value },
+                  }))
+                }
+                placeholder="Ex.: Branco, Cyan, Magenta, Preto"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
+              />
+            </div>
           </div>
           <div>
             <label className="block text-[11px] font-semibold text-slate-700 mb-1">Observações (Impressão)</label>
@@ -1532,60 +1640,180 @@ export function OpTechnicalSheetPanel({
               className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
             />
           </div>
+
+          <div className="pt-2 border-t border-slate-100">
+            <ImpressaoTechnicalDrawing
+              descricaoItem={order.descricaoItem}
+              material={order.material}
+              observacaoPedido={order.observacao}
+              categoriaProduto={order.categoriaProduto}
+              impressao={draftFicha.impressao}
+              extrusao={draftFicha.extrusao}
+            />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                <BarChart2 className="w-3.5 h-3.5 text-blue-600" />
+                <span>Resumo Produzido nos Setores (Rota da OP)</span>
+              </div>
+              {corteRouteSummary.plannedKg > 0 && (
+                <span className="text-[11px] text-slate-500 font-mono">
+                  Pedido: <strong className="text-slate-800">{kg(corteRouteSummary.plannedKg)}</strong>
+                </span>
+              )}
+            </div>
+            <div
+              className="grid gap-2"
+              style={{
+                gridTemplateColumns: `repeat(${Math.max(1, Math.min(5, corteRouteSummary.items.length))}, minmax(0, 1fr))`,
+              }}
+            >
+              {corteRouteSummary.items.map(item => (
+                <div
+                  key={item.sector}
+                  className={`p-2 rounded-lg border text-center ${
+                    item.producedKg > 0
+                      ? "bg-amber-50/70 border-amber-200 text-slate-900"
+                      : "bg-slate-50 border-slate-200 text-slate-500"
+                  }`}
+                >
+                  <div className="text-[11px] font-bold truncate">{item.label}</div>
+                  <div className="font-mono font-bold text-xs text-slate-900 mt-0.5 tabular-nums">
+                    {item.producedKg > 0 ? kg(item.producedKg) : "0,0 kg"}
+                  </div>
+                  <div className="text-[10px] font-semibold mt-0.5 tabular-nums">
+                    <span className={item.pct >= 100 ? "text-emerald-700 font-bold" : ""}>
+                      {corteRouteSummary.plannedKg > 0 ? `${item.pct}%` : "—"}
+                    </span>
+                    <span className="mx-1 text-slate-400">·</span>
+                    <span>
+                      {item.countLabel}: <strong className="text-slate-800">{item.bobinasCount}</strong>
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 
       {/* CONTEÚDO: LAMINAÇÃO */}
       {activeSectorTab === "LAMINAÇÃO" && (
         <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
-          <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide border-b border-slate-100 pb-2">
-            Ficha Técnica de Laminação
-          </h4>
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            <div className="sm:col-span-2">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+            <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+              Ficha Técnica de Laminação
+            </h4>
+            {laminacaoMetrics.gramaturaTotalGm2 > 0 && (
+              <span className="text-[11px] font-semibold text-slate-600 font-mono">
+                Gramatura Total:{" "}
+                <strong className="text-slate-900">
+                  {laminacaoMetrics.gramaturaTotalGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} g/m²
+                </strong>
+                {laminacaoMetrics.metrosPorKg !== null && (
+                  <>
+                    {" · "}
+                    <strong className="text-blue-700">
+                      {laminacaoMetrics.metrosPorKg.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m/kg
+                    </strong>
+                  </>
+                )}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="col-span-2">
               <label className="block text-[11px] font-semibold text-slate-700 mb-1">Estrutura (Filmes)</label>
               <input
                 type="text"
                 disabled={isLocked}
                 value={draftFicha.laminacao?.estruturaFilmes ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    laminacao: { ...(p.laminacao || {}), estruturaFilmes: e.target.value },
-                  }))
-                }
-                placeholder="Ex.: PET 12µm + PEBD 60µm"
+                onChange={e => updateLaminacao({ estruturaFilmes: e.target.value })}
+                placeholder="Ex.: PET 12 + PE 78 ou BOPP 20 + PE 60"
                 className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Adesivo</label>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Largura Bobina (mm)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.larguraBobinaMm ?? ""}
+                onChange={e => updateLaminacao({ larguraBobinaMm: parseFloat(e.target.value) || undefined })}
+                placeholder={
+                  extrusao.larguraBobinaFinalMm
+                    ? `Auto: ${extrusao.larguraBobinaFinalMm} mm`
+                    : "Ex.: 380"
+                }
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Adesivo (Tipo)</label>
               <input
                 type="text"
                 disabled={isLocked}
                 value={draftFicha.laminacao?.adesivo ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    laminacao: { ...(p.laminacao || {}), adesivo: e.target.value },
-                  }))
-                }
+                onChange={e => updateLaminacao({ adesivo: e.target.value })}
+                placeholder="Ex.: PU Bicomponente"
                 className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
               />
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Gramatura (g/m²)</label>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Gramatura Adesivo (g/m²)</label>
               <input
                 type="number"
                 step="0.1"
                 disabled={isLocked}
-                value={draftFicha.laminacao?.gramaturaAdesivoGm2 ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    laminacao: { ...(p.laminacao || {}), gramaturaAdesivoGm2: parseFloat(e.target.value) || undefined },
-                  }))
+                value={
+                  draftFicha.laminacao?.gramaturaAdesivoGm2 !== undefined &&
+                  laminacaoMetrics.gramaturaFilmesGm2 > 0 &&
+                  draftFicha.laminacao.gramaturaAdesivoGm2 > laminacaoMetrics.gramaturaFilmesGm2
+                    ? laminacaoMetrics.gramaturaAdesivoGm2
+                    : (draftFicha.laminacao?.gramaturaAdesivoGm2 ?? "")
                 }
+                onChange={e => updateLaminacao({ gramaturaAdesivoGm2: parseFloat(e.target.value) || undefined })}
+                placeholder="Ex.: 2,0"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Gramatura Total (g/m²)</label>
+              <div className="w-full h-9 px-2.5 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between font-mono text-xs">
+                <strong className="text-slate-900">
+                  {laminacaoMetrics.gramaturaTotalGm2 > 0
+                    ? `${laminacaoMetrics.gramaturaTotalGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} g/m²`
+                    : "—"}
+                </strong>
+                {laminacaoMetrics.gramaturaFilmesGm2 > 0 && (
+                  <span className="text-[10px] text-slate-500">
+                    ({laminacaoMetrics.gramaturaFilmesGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} + {laminacaoMetrics.gramaturaAdesivoGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                  </span>
+                )}
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Peso Bobina (kg)</label>
+              <input
+                type="number"
+                step="0.1"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.pesoBobinaKg ?? ""}
+                onChange={e => updateLaminacao({ pesoBobinaKg: parseFloat(e.target.value) || undefined })}
+                placeholder="Ex.: 150"
+                className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">Metragem Bobina (m)</label>
+              <input
+                type="number"
+                disabled={isLocked}
+                value={draftFicha.laminacao?.comprimentoBobinaM ?? ""}
+                onChange={e => updateLaminacao({ comprimentoBobinaM: parseFloat(e.target.value) || undefined })}
+                placeholder="Auto pelo peso"
                 className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
               />
             </div>
@@ -1595,12 +1823,7 @@ export function OpTechnicalSheetPanel({
                 type="number"
                 disabled={isLocked}
                 value={draftFicha.laminacao?.tempoCuraHoras ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    laminacao: { ...(p.laminacao || {}), tempoCuraHoras: parseFloat(e.target.value) || undefined },
-                  }))
-                }
+                onChange={e => updateLaminacao({ tempoCuraHoras: parseFloat(e.target.value) || undefined })}
                 className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
               />
             </div>
@@ -1610,30 +1833,242 @@ export function OpTechnicalSheetPanel({
                 type="number"
                 disabled={isLocked}
                 value={draftFicha.laminacao?.velocidadePlanejadaKgH ?? ""}
-                onChange={e =>
-                  setDraftFicha(p => ({
-                    ...p,
-                    laminacao: { ...(p.laminacao || {}), velocidadePlanejadaKgH: parseFloat(e.target.value) || undefined },
-                  }))
-                }
+                onChange={e => updateLaminacao({ velocidadePlanejadaKgH: parseFloat(e.target.value) || undefined })}
                 className="w-full h-9 px-2.5 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg font-mono"
               />
             </div>
+            <div className="col-span-2 flex items-end">
+              <div className="w-full min-h-9 px-3 py-1.5 bg-blue-50/70 border border-blue-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-slate-700">
+                  Rendimento:{" "}
+                  <strong className="font-mono text-slate-900">
+                    {laminacaoMetrics.rendimentoM2PorKg !== null
+                      ? `${laminacaoMetrics.rendimentoM2PorKg.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} m²/kg`
+                      : "—"}
+                  </strong>
+                </span>
+                <span className="text-slate-700">
+                  1.000 m:{" "}
+                  <strong className="font-mono text-slate-900">
+                    {laminacaoMetrics.kgPor1000mTotal !== null
+                      ? `${laminacaoMetrics.kgPor1000mTotal.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg`
+                      : "Informe largura"}
+                  </strong>
+                </span>
+                {laminacaoMetrics.metrosTotaisOp !== null && (
+                  <span className="text-blue-900">
+                    OP Total:{" "}
+                    <strong className="font-mono">
+                      {laminacaoMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m
+                    </strong>
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
+
+          {/* Relação Automática Metros x Kg por Tipo de Filme (Camadas) */}
+          <div className="border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                Relação Automática Metros &amp; Kg por Tipo de Filme (Camadas)
+              </span>
+              <span className="text-[11px] text-slate-600 font-mono">
+                {laminacaoMetrics.larguraBobinaMm
+                  ? `Largura: ${laminacaoMetrics.larguraBobinaMm} mm`
+                  : "Largura pendente"}
+                {laminacaoMetrics.pesoTotalOpKg
+                  ? ` · OP: ${laminacaoMetrics.pesoTotalOpKg.toLocaleString("pt-BR")} kg`
+                  : ""}
+                {laminacaoMetrics.metrosTotaisOp !== null
+                  ? ` (${laminacaoMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m)`
+                  : ""}
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="bg-slate-50/70 border-b border-slate-200 text-left text-[10px] font-bold uppercase text-slate-500">
+                    <th className="py-1.5 px-2.5">Camada / Filme</th>
+                    <th className="py-1.5 px-2.5 text-right">Espessura · Dens.</th>
+                    <th className="py-1.5 px-2.5 text-right">Gramatura (g/m²)</th>
+                    <th className="py-1.5 px-2.5 text-right">Part. (%)</th>
+                    <th className="py-1.5 px-2.5 text-right">Kg / 1.000 m</th>
+                    {laminacaoMetrics.pesoBobinaKg !== null && (
+                      <th className="py-1.5 px-2.5 text-right">Kg / Bobina</th>
+                    )}
+                    <th className="py-1.5 px-2.5 text-right">Metros &amp; Kg na OP</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {laminacaoMetrics.camadas.map(camada => (
+                    <tr key={camada.ordem} className="hover:bg-slate-50/60">
+                      <td className="py-1.5 px-2.5 font-semibold text-slate-900">
+                        {camada.ordem}ª Camada · {camada.tipoFilme}
+                        {camada.espessuraMicras !== null ? ` ${camada.espessuraMicras} µm` : ""}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-600">
+                        {camada.espessuraMicras !== null
+                          ? `${camada.espessuraMicras} µm · ${camada.densidadeGCm3.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                          : `${camada.densidadeGCm3.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} g/cm³`}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900">
+                        {camada.gramaturaGm2 !== null
+                          ? camada.gramaturaGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+                          : "—"}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-700">
+                        {camada.participacaoPct !== null ? `${camada.participacaoPct.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` : "—"}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-800">
+                        {camada.kgPor1000m !== null
+                          ? `${camada.kgPor1000m.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg`
+                          : "—"}
+                      </td>
+                      {laminacaoMetrics.pesoBobinaKg !== null && (
+                        <td className="py-1.5 px-2.5 text-right font-mono text-slate-800">
+                          {camada.kgPorBobina !== null
+                            ? `${camada.kgPorBobina.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg`
+                            : "—"}
+                        </td>
+                      )}
+                      <td className="py-1.5 px-2.5 text-right font-mono font-semibold text-slate-900">
+                        {camada.kgNaOp !== null && laminacaoMetrics.metrosTotaisOp !== null
+                          ? `${laminacaoMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m · ${camada.kgNaOp.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg`
+                          : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                  {laminacaoMetrics.gramaturaAdesivoGm2 > 0 && (
+                    <tr className="bg-amber-50/40">
+                      <td className="py-1.5 px-2.5 font-semibold text-slate-800">
+                        Adesivo ({laminacaoMetrics.adesivoLabel})
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-500">Aplicação</td>
+                      <td className="py-1.5 px-2.5 text-right font-mono font-bold text-slate-900">
+                        {laminacaoMetrics.gramaturaAdesivoGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-700">
+                        {laminacaoMetrics.participacaoAdesivoPct !== null
+                          ? `${laminacaoMetrics.participacaoAdesivoPct.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`
+                          : "—"}
+                      </td>
+                      <td className="py-1.5 px-2.5 text-right font-mono text-slate-800">
+                        {laminacaoMetrics.kgPor1000mAdesivo !== null
+                          ? `${laminacaoMetrics.kgPor1000mAdesivo.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg`
+                          : "—"}
+                      </td>
+                      {laminacaoMetrics.pesoBobinaKg !== null && (
+                        <td className="py-1.5 px-2.5 text-right font-mono text-slate-800">
+                          {laminacaoMetrics.kgAdesivoBobina !== null
+                            ? `${laminacaoMetrics.kgAdesivoBobina.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg`
+                            : "—"}
+                        </td>
+                      )}
+                      <td className="py-1.5 px-2.5 text-right font-mono font-semibold text-slate-900">
+                        {laminacaoMetrics.kgAdesivoNaOp !== null && laminacaoMetrics.metrosTotaisOp !== null
+                          ? `${laminacaoMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m · ${laminacaoMetrics.kgAdesivoNaOp.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg`
+                          : "—"}
+                      </td>
+                    </tr>
+                  )}
+                  <tr className="bg-slate-100/80 font-bold text-slate-900">
+                    <td className="py-1.5 px-2.5">Total Estrutura Laminada</td>
+                    <td className="py-1.5 px-2.5 text-right font-mono text-[11px] text-slate-600">
+                      s/ adesivo: {laminacaoMetrics.gramaturaFilmesGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </td>
+                    <td className="py-1.5 px-2.5 text-right font-mono">
+                      {laminacaoMetrics.gramaturaTotalGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </td>
+                    <td className="py-1.5 px-2.5 text-right font-mono">100,0%</td>
+                    <td className="py-1.5 px-2.5 text-right font-mono">
+                      {laminacaoMetrics.kgPor1000mTotal !== null
+                        ? `${laminacaoMetrics.kgPor1000mTotal.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg`
+                        : "—"}
+                    </td>
+                    {laminacaoMetrics.pesoBobinaKg !== null && (
+                      <td className="py-1.5 px-2.5 text-right font-mono">
+                        {laminacaoMetrics.pesoBobinaKg.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg
+                      </td>
+                    )}
+                    <td className="py-1.5 px-2.5 text-right font-mono text-blue-800">
+                      {laminacaoMetrics.metrosTotaisOp !== null && laminacaoMetrics.pesoTotalOpKg !== null
+                        ? `${laminacaoMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m · ${laminacaoMetrics.pesoTotalOpKg.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg`
+                        : "—"}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <div>
             <label className="block text-[11px] font-semibold text-slate-700 mb-1">Observações (Laminação)</label>
             <textarea
               rows={2}
               disabled={isLocked}
               value={draftFicha.laminacao?.observacoes ?? ""}
-              onChange={e =>
-                setDraftFicha(p => ({
-                  ...p,
-                  laminacao: { ...(p.laminacao || {}), observacoes: e.target.value },
-                }))
-              }
+              onChange={e => updateLaminacao({ observacoes: e.target.value })}
               className="w-full px-3 py-2 bg-white disabled:bg-slate-50 border border-slate-300 rounded-lg"
             />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100">
+            <LaminacaoTechnicalDrawing
+              descricaoItem={order.descricaoItem}
+              material={order.material}
+              observacaoPedido={order.observacao}
+              categoriaProduto={order.categoriaProduto}
+              quantidadePedidoKg={order.quantidade}
+              laminacao={draftFicha.laminacao}
+              extrusao={draftFicha.extrusao}
+              impressao={draftFicha.impressao}
+            />
+          </div>
+
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-800 uppercase tracking-wide">
+                <BarChart2 className="w-3.5 h-3.5 text-blue-600" />
+                <span>Resumo Produzido nos Setores (Rota da OP)</span>
+              </div>
+              {corteRouteSummary.plannedKg > 0 && (
+                <span className="text-[11px] text-slate-500 font-mono">
+                  Pedido: <strong className="text-slate-800">{kg(corteRouteSummary.plannedKg)}</strong>
+                </span>
+              )}
+            </div>
+            <div
+              className="grid gap-2"
+              style={{
+                gridTemplateColumns: `repeat(${Math.max(1, Math.min(5, corteRouteSummary.items.length))}, minmax(0, 1fr))`,
+              }}
+            >
+              {corteRouteSummary.items.map(item => (
+                <div
+                  key={item.sector}
+                  className={`p-2 rounded-lg border text-center ${
+                    item.producedKg > 0
+                      ? "bg-amber-50/70 border-amber-200 text-slate-900"
+                      : "bg-slate-50 border-slate-200 text-slate-500"
+                  }`}
+                >
+                  <div className="text-[11px] font-bold truncate">{item.label}</div>
+                  <div className="font-mono font-bold text-xs text-slate-900 mt-0.5 tabular-nums">
+                    {item.producedKg > 0 ? kg(item.producedKg) : "0,0 kg"}
+                  </div>
+                  <div className="text-[10px] font-semibold mt-0.5 tabular-nums">
+                    <span className={item.pct >= 100 ? "text-emerald-700 font-bold" : ""}>
+                      {corteRouteSummary.plannedKg > 0 ? `${item.pct}%` : "—"}
+                    </span>
+                    <span className="mx-1 text-slate-400">·</span>
+                    <span>
+                      {item.countLabel}: <strong className="text-slate-800">{item.bobinasCount}</strong>
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}

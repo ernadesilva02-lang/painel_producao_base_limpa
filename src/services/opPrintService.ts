@@ -1,6 +1,7 @@
 import QRCode from "qrcode";
 import { Machine, Order, PaleteRomaneio, Production, Sector, Totals } from "../types/forpack";
 import { categoryLabel, date, getOrderRouteSectorSummary, kg, number } from "../utils/formatters";
+import { formatTenantHeaderIdentity, getActiveTenantBranding } from "./tenantService";
 import {
   CORTE_EXTRUSAO_LABELS,
   EXTRUSORA_PERFIS,
@@ -16,6 +17,11 @@ import {
   calculateRebobinadeiraCoilMetrics,
   formatRebobinadeiraPesoMetragem,
 } from "./rebobinadeiraDrawingSvg";
+import { buildImpressaoTechnicalSvg } from "./impressaoDrawingSvg";
+import {
+  buildLaminacaoTechnicalSvg,
+  calculateLaminacaoLayerMetrics,
+} from "./laminacaoDrawingSvg";
 
 function escapeHtml(value: string | number | null | undefined): string {
   return String(value ?? "")
@@ -239,6 +245,7 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
 
   if (sector === "IMPRESSÃO") {
     const imp = fichas?.impressao;
+    const impTrat = imp?.tratamento || fichas?.extrusao?.tratamento;
     return `
       <section class="block">
         <div class="block-head">
@@ -249,9 +256,9 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
           <div class="spec-cell"><small>NÚMERO DE CORES</small><strong>${fmtNum(imp?.numCores, "cores")}</strong></div>
           <div class="spec-cell"><small>CLICHÊ / REFERÊNCIA</small><strong>${escapeHtml(imp?.codigoCliche || "—")}</strong></div>
           <div class="spec-cell"><small>PASSO (CILINDRO)</small><strong>${fmtNum(imp?.passoMm, "mm")}</strong></div>
-          <div class="spec-cell"><small>LARGURA DE IMPRESSÃO</small><strong>${fmtNum(imp?.larguraImpressaoMm, "mm")}</strong></div>
+          <div class="spec-cell"><small>LARGURA DE IMPRESSÃO</small><strong>${fmtNum(imp?.larguraImpressaoMm || fichas?.extrusao?.larguraBobinaFinalMm, "mm")}</strong></div>
           <div class="spec-cell"><small>SENTIDO BOBINAMENTO</small><strong>${escapeHtml(imp?.sentidoBobinamento || "—")}</strong></div>
-          <div class="spec-cell"><small>TRATAMENTO</small><strong>${imp?.tratamento ? TRATAMENTO_LABELS[imp.tratamento] : "—"}</strong></div>
+          <div class="spec-cell"><small>TRATAMENTO</small><strong>${impTrat ? TRATAMENTO_LABELS[impTrat] : "—"}</strong></div>
           <div class="spec-cell span-2"><small>CORES / TINTAS UTILIZADAS</small><strong>${escapeHtml(imp?.coresTintas || "—")}</strong></div>
         </div>
       </section>
@@ -264,23 +271,97 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
 
   if (sector === "LAMINAÇÃO") {
     const lam = fichas?.laminacao;
+    const lamMetrics = calculateLaminacaoLayerMetrics({
+      descricaoItem: order.descricaoItem,
+      material: order.material,
+      observacaoPedido: order.observacao,
+      categoriaProduto: order.categoriaProduto,
+      quantidadePedidoKg: order.quantidade,
+      laminacao: lam,
+      extrusao: fichas?.extrusao,
+      impressao: fichas?.impressao,
+    });
+    const bobinaLabel =
+      lamMetrics.pesoBobinaKg !== null && lamMetrics.comprimentoBobinaM !== null
+        ? `${lamMetrics.pesoBobinaKg.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} kg · ${lamMetrics.comprimentoBobinaM.toLocaleString("pt-BR", { maximumFractionDigits: 0 })} m`
+        : "—";
+    const layerRowsHtml = lamMetrics.camadas
+      .map(
+        c => `
+      <tr>
+        <td class="strong-cell">${escapeHtml(`${c.ordem}ª · ${c.tipoFilme}${c.espessuraMicras !== null ? ` ${c.espessuraMicras} µm` : ""}`)}</td>
+        <td class="num">${escapeHtml(`${c.densidadeGCm3.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} g/cm³`)}</td>
+        <td class="num strong-cell">${c.gramaturaGm2 !== null ? escapeHtml(c.gramaturaGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })) : "—"}</td>
+        <td class="num">${c.participacaoPct !== null ? `${c.participacaoPct.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` : "—"}</td>
+        <td class="num">${c.kgPor1000m !== null ? `${c.kgPor1000m.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg` : "—"}</td>
+        <td class="num strong-cell">${c.kgNaOp !== null && lamMetrics.metrosTotaisOp !== null ? `${lamMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m · ${c.kgNaOp.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg` : "—"}</td>
+      </tr>`
+      )
+      .join("");
+    const adesivoRowHtml =
+      lamMetrics.gramaturaAdesivoGm2 > 0
+        ? `
+      <tr>
+        <td>${escapeHtml(`Adesivo (${lamMetrics.adesivoLabel})`)}</td>
+        <td class="num">Aplicação</td>
+        <td class="num strong-cell">${escapeHtml(lamMetrics.gramaturaAdesivoGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}</td>
+        <td class="num">${lamMetrics.participacaoAdesivoPct !== null ? `${lamMetrics.participacaoAdesivoPct.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%` : "—"}</td>
+        <td class="num">${lamMetrics.kgPor1000mAdesivo !== null ? `${lamMetrics.kgPor1000mAdesivo.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg` : "—"}</td>
+        <td class="num strong-cell">${lamMetrics.kgAdesivoNaOp !== null && lamMetrics.metrosTotaisOp !== null ? `${lamMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m · ${lamMetrics.kgAdesivoNaOp.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg` : "—"}</td>
+      </tr>`
+        : "";
+    const totalRowHtml = `
+      <tr class="lam-total-row">
+        <td class="strong-cell">Total Estrutura Laminada</td>
+        <td class="num">${escapeHtml(`s/ ades.: ${lamMetrics.gramaturaFilmesGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)}</td>
+        <td class="num strong-cell">${lamMetrics.gramaturaTotalGm2 > 0 ? escapeHtml(lamMetrics.gramaturaTotalGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })) : "—"}</td>
+        <td class="num strong-cell">100,0%</td>
+        <td class="num strong-cell">${lamMetrics.kgPor1000mTotal !== null ? `${lamMetrics.kgPor1000mTotal.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} kg` : "—"}</td>
+        <td class="num strong-cell">${lamMetrics.metrosTotaisOp !== null && lamMetrics.pesoTotalOpKg !== null ? `${lamMetrics.metrosTotaisOp.toLocaleString("pt-BR")} m · ${lamMetrics.pesoTotalOpKg.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} kg` : "—"}</td>
+      </tr>`;
+
     return `
       <section class="block">
         <div class="block-head">
           <h3>PARÂMETROS TÉCNICOS DE LAMINAÇÃO</h3>
-          <span>Estrutura e Cura</span>
+          <span>${lamMetrics.metrosPorKg !== null ? `Rendimento: <strong>${lamMetrics.metrosPorKg.toLocaleString("pt-BR", { maximumFractionDigits: 2 })} m/kg</strong>` : "Estrutura e Cura"}</span>
         </div>
         <div class="spec-grid">
           <div class="spec-cell span-2"><small>ESTRUTURA (FILMES QUE COMPÕEM)</small><strong>${escapeHtml(lam?.estruturaFilmes || order.material || "—")}</strong></div>
-          <div class="spec-cell"><small>ADESIVO</small><strong>${escapeHtml(lam?.adesivo || "—")}</strong></div>
-          <div class="spec-cell"><small>GRAMATURA DO ADESIVO</small><strong>${fmtNum(lam?.gramaturaAdesivoGm2, "g/m²")}</strong></div>
+          <div class="spec-cell"><small>LARGURA BOBINA</small><strong>${fmtNum(lamMetrics.larguraBobinaMm, "mm")}</strong></div>
+          <div class="spec-cell"><small>GRAMATURA TOTAL</small><strong>${lamMetrics.gramaturaTotalGm2 > 0 ? `${lamMetrics.gramaturaTotalGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} g/m²` : "—"}</strong></div>
+          <div class="spec-cell"><small>ADESIVO / APLICAÇÃO</small><strong>${escapeHtml(`${lamMetrics.adesivoLabel}${lamMetrics.gramaturaAdesivoGm2 > 0 ? ` · ${lamMetrics.gramaturaAdesivoGm2.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} g/m²` : ""}`)}</strong></div>
+          <div class="spec-cell"><small>PESO / METRAGEM BOBINA</small><strong>${escapeHtml(bobinaLabel)}</strong></div>
           <div class="spec-cell"><small>TEMPO DE CURA</small><strong>${fmtNum(lam?.tempoCuraHoras, "horas")}</strong></div>
           <div class="spec-cell"><small>VELOCIDADE PLANEJADA</small><strong>${fmtNum(lam?.velocidadePlanejadaKgH, "kg/h")}</strong></div>
         </div>
       </section>
       <section class="block">
+        <div class="block-head">
+          <h3>RELAÇÃO METROS &amp; KG POR TIPO DE FILME (CAMADAS)</h3>
+          <span>${lamMetrics.rendimentoM2PorKg !== null ? `${lamMetrics.rendimentoM2PorKg.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} m²/kg` : "Cálculo Automático"}</span>
+        </div>
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Camada / Filme</th>
+              <th class="num" style="width:82px">Densidade</th>
+              <th class="num" style="width:74px">Gram. (g/m²)</th>
+              <th class="num" style="width:58px">Part. (%)</th>
+              <th class="num" style="width:84px">Kg / 1.000 m</th>
+              <th class="num" style="width:138px">Metros &amp; Kg na OP</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${layerRowsHtml}
+            ${adesivoRowHtml}
+            ${totalRowHtml}
+          </tbody>
+        </table>
+      </section>
+      <section class="block">
         <div class="block-head"><h3>OBSERVAÇÕES DE LAMINAÇÃO</h3></div>
-        <div class="obs-box">${escapeHtml(lam?.observacoes || order.observacao || "Verificar alinhamento de bordas e teste de delaminação.")}</div>
+        <div class="obs-box">${escapeHtml(lam?.observacoes || order.observacao || "Verificar alinhamento de bordas, gramatura de adesivo e teste de delaminação.")}</div>
       </section>
     `;
   }
@@ -369,7 +450,8 @@ export async function printOpTechnicalSheets(options: {
   const qrBySector = new Map<Sector, string>();
   await Promise.all(
     sectorsToPrint.map(async sec => {
-      const payload = `FORPACK-OP:${opLabel}|ID:${order.id}|SETOR:${sec}|REV:${revLabel}`;
+      const brand = getActiveTenantBranding();
+      const payload = `${(brand.slug || "PLANTA").toUpperCase()}-OP:${opLabel}|ID:${order.id}|SETOR:${sec}|REV:${revLabel}`;
       try {
         const dataUrl = await QRCode.toDataURL(payload, {
           width: 140,
@@ -395,6 +477,10 @@ export async function printOpTechnicalSheets(options: {
           ? "sector-corte"
           : sec === "REBOBINADEIRA"
           ? "sector-rebobinadeira"
+          : sec === "IMPRESSÃO"
+          ? "sector-impressao"
+          : sec === "LAMINAÇÃO"
+          ? "sector-laminacao"
           : "";
       const sectorPostObsDrawingHtml =
         sec === "CORTE"
@@ -440,15 +526,59 @@ export async function printOpTechnicalSheets(options: {
             )}
           </div>
         </section>`
+          : sec === "IMPRESSÃO"
+          ? `
+        <section class="block drawing-block">
+          <div class="block-head">
+            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DE IMPRESSÃO (FLEXOGRAFIA)</h3>
+            <span>Planta CAD · Preto e Branco</span>
+          </div>
+          <div class="drawing-canvas">
+            ${buildImpressaoTechnicalSvg(
+              {
+                descricaoItem: order.descricaoItem,
+                material: order.material,
+                observacaoPedido: order.observacao,
+                categoriaProduto: order.categoriaProduto,
+                impressao: order.fichaSetores?.impressao,
+                extrusao: order.fichaSetores?.extrusao,
+              },
+              `imp-print-${idx}`
+            )}
+          </div>
+        </section>`
+          : sec === "LAMINAÇÃO"
+          ? `
+        <section class="block drawing-block">
+          <div class="block-head">
+            <h3>DESENHO TÉCNICO / ESPECIFICAÇÃO VISUAL DE LAMINAÇÃO</h3>
+            <span>Planta CAD · Preto e Branco</span>
+          </div>
+          <div class="drawing-canvas">
+            ${buildLaminacaoTechnicalSvg(
+              {
+                descricaoItem: order.descricaoItem,
+                material: order.material,
+                observacaoPedido: order.observacao,
+                categoriaProduto: order.categoriaProduto,
+                quantidadePedidoKg: order.quantidade,
+                laminacao: order.fichaSetores?.laminacao,
+                extrusao: order.fichaSetores?.extrusao,
+                impressao: order.fichaSetores?.impressao,
+              },
+              `lam-print-${idx}`
+            )}
+          </div>
+        </section>`
           : "";
 
       const routeSummary =
-        sec === "CORTE" || sec === "REBOBINADEIRA"
+        sec === "CORTE" || sec === "REBOBINADEIRA" || sec === "IMPRESSÃO" || sec === "LAMINAÇÃO"
           ? getOrderRouteSectorSummary(order, route, records, machines, totals, paletes)
           : null;
 
       const sectorResumoSetoresHtml =
-        (sec === "CORTE" || sec === "REBOBINADEIRA") && routeSummary
+        (sec === "CORTE" || sec === "REBOBINADEIRA" || sec === "IMPRESSÃO" || sec === "LAMINAÇÃO") && routeSummary
           ? `
         <section class="block sector-summary-block">
           <div class="block-head">
@@ -476,7 +606,14 @@ export async function printOpTechnicalSheets(options: {
         </section>`
           : "";
 
-      const conferenceRowCount = sec === "CORTE" || sec === "REBOBINADEIRA" ? 9 : sec === "EXTRUSÃO" ? 4 : 3;
+      const conferenceRowCount =
+        sec === "CORTE" || sec === "REBOBINADEIRA" || sec === "IMPRESSÃO"
+          ? 9
+          : sec === "LAMINAÇÃO"
+          ? 5
+          : sec === "EXTRUSÃO"
+          ? 4
+          : 3;
       const conferenceRowsHtml = Array.from({ length: conferenceRowCount })
         .map(() => `<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>`)
         .join("");
@@ -485,9 +622,9 @@ export async function printOpTechnicalSheets(options: {
       <article class="op-page ${sectorClass} ${idx < sectorsToPrint.length - 1 ? "break-after" : ""}">
         <header class="op-header">
           <div class="brand-col">
-            <div class="brand-badge">FP</div>
+            <div class="brand-badge">${escapeHtml(getActiveTenantBranding().sigla || "FP")}</div>
             <div>
-              <strong>FORPACK · GUAIÚBA</strong>
+              <strong>${escapeHtml(formatTenantHeaderIdentity())}</strong>
               <span>ORDEM DE PRODUÇÃO INDUSTRIAL — FICHA DE SETOR</span>
             </div>
           </div>
@@ -583,7 +720,7 @@ export async function printOpTechnicalSheets(options: {
         </section>
 
         <footer class="op-footer">
-          <span>Painel Forpack Guaiúba · Emitido em ${escapeHtml(nowStr)}${
+          <span>${escapeHtml(formatTenantHeaderIdentity())} · Emitido em ${escapeHtml(nowStr)}${
         order.emitidaPor ? ` por ${escapeHtml(order.emitidaPor)}` : ""
       }</span>
           <span>Folha ${idx + 1} de ${sectorsToPrint.length} · ${escapeHtml(sec)}</span>
@@ -680,8 +817,8 @@ export async function printOpTechnicalSheets(options: {
     .op-page.sector-extrusao .obs-box { padding: 7px 9px; min-height: 36px; }
     .op-page.sector-extrusao .conference-block { break-inside: avoid; page-break-inside: avoid; }
     .op-page.sector-extrusao .sign-table td { height: 19px; }
-    .op-page.sector-corte, .op-page.sector-rebobinadeira { gap: 7px; }
-    .op-page.sector-corte .drawing-canvas, .op-page.sector-rebobinadeira .drawing-canvas { height: 174px; min-height: 170px; max-height: 185px; }
+    .op-page.sector-corte, .op-page.sector-rebobinadeira, .op-page.sector-impressao, .op-page.sector-laminacao { gap: 7px; }
+    .op-page.sector-corte .drawing-canvas, .op-page.sector-rebobinadeira .drawing-canvas, .op-page.sector-impressao .drawing-canvas, .op-page.sector-laminacao .drawing-canvas { height: 174px; min-height: 170px; max-height: 185px; }
     .sector-summary-block { break-inside: avoid; page-break-inside: avoid; }
     .sector-summary-grid { display: grid; }
     .sector-sum-cell { padding: 5px 8px; border-right: 1px solid #cbd5e1; text-align: center; background: #fff; color: #64748b; }
@@ -692,9 +829,16 @@ export async function printOpTechnicalSheets(options: {
     .sector-sum-cell:not(.has-prod) strong { color: #64748b; font-weight: 700; }
     .sector-sum-meta { margin-top: 2px; font-size: 8.5px; display: flex; align-items: center; justify-content: center; gap: 4px; font-variant-numeric: tabular-nums; }
     .sector-sum-meta b { color: #0f172a; }
-    .op-page.sector-corte .conference-block, .op-page.sector-rebobinadeira .conference-block { break-inside: avoid; page-break-inside: avoid; }
-    .op-page.sector-corte .sign-table th, .op-page.sector-rebobinadeira .sign-table th { padding: 4.5px 8px; }
-    .op-page.sector-corte .sign-table td, .op-page.sector-rebobinadeira .sign-table td { height: 21px; padding: 2.5px 8px; }
+    .op-page.sector-corte .conference-block, .op-page.sector-rebobinadeira .conference-block, .op-page.sector-impressao .conference-block, .op-page.sector-laminacao .conference-block { break-inside: avoid; page-break-inside: avoid; }
+    .op-page.sector-corte .sign-table th, .op-page.sector-rebobinadeira .sign-table th, .op-page.sector-impressao .sign-table th, .op-page.sector-laminacao .sign-table th { padding: 4.5px 8px; }
+    .op-page.sector-corte .sign-table td, .op-page.sector-rebobinadeira .sign-table td, .op-page.sector-impressao .sign-table td, .op-page.sector-laminacao .sign-table td { height: 21px; padding: 2.5px 8px; }
+    .op-page.sector-laminacao { gap: 6px; }
+    .op-page.sector-laminacao .spec-cell { padding: 5px 8px; }
+    .op-page.sector-laminacao .data-table th, .op-page.sector-laminacao .data-table td { padding: 3.5px 7px; font-size: 9.5px; }
+    .op-page.sector-laminacao .obs-box { padding: 6px 8px; min-height: 32px; }
+    .op-page.sector-laminacao .drawing-canvas { height: 168px; min-height: 164px; max-height: 176px; }
+    .op-page.sector-laminacao .sign-table td { height: 19px; padding: 2px 7px; }
+    .lam-total-row td { background: #f1f5f9; border-top: 1px solid #94a3b8; }
     .op-footer { margin-top: auto; padding-top: 6px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 8.5px; color: #64748b; }
   </style>
 </head>

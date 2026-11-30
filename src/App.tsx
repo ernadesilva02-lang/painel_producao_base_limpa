@@ -43,6 +43,11 @@ import {
   loadInsumos,
   loadFichasTecnicas,
   DEFAULT_FICHAS_TECNICAS,
+  DEFAULT_CUSTOS_SETORES,
+  saveCustoSetor,
+  saveFichasTecnicas,
+  saveTenantBranding,
+  saveSaasTenantsRegistry,
 } from "./services/supabaseApi";
 import {
   ACCESS_STORAGE_KEY,
@@ -67,6 +72,8 @@ import {
   Coins,
   LogOut,
   ShieldAlert,
+  Building2,
+  FlaskConical,
 } from "lucide-react";
 import {
   AuthSession,
@@ -74,12 +81,42 @@ import {
   signOut,
   onAuthSessionChange,
   getDisplayInitials,
+  createDemoSession,
 } from "./services/authService";
 import { LoginScreen } from "./components/LoginScreen";
 
 import { DatabaseMigrationModal } from "./components/DatabaseMigrationModal";
 import { TechnicalClosureModal } from "./components/TechnicalClosureModal";
 import { CostAndSuppliesView } from "./components/CostAndSuppliesView";
+import { SaasPlatformPanel } from "./components/SaasPlatformPanel";
+import { MultiTenantContext, SaasTenantRecord, TenantBranding } from "./types/saas";
+import {
+  applyTenantBranding,
+  createInitialSaasTenants,
+  DEFAULT_TENANT_BRANDING,
+  formatTenantHeaderIdentity,
+  getActiveTenantBranding,
+  onTenantBrandingChange,
+  SAAS_TENANTS_STORAGE_KEY,
+  TENANT_BRANDING_STORAGE_KEY,
+} from "./services/tenantService";
+import {
+  getMultiTenantContext,
+  loadPlatformTenantsFromDb,
+  onMultiTenantContextChange,
+  resolveTenantSession,
+  switchActiveTenant,
+  syncTenantBrandingToDb,
+  syncTenantMembersFromProfiles,
+} from "./services/tenantSessionService";
+import {
+  enterSandboxMode,
+  exitSandboxMode,
+  getActiveSandboxPresetId,
+  isSandboxMode,
+  SANDBOX_PRESETS,
+  switchSandboxPreset,
+} from "./services/demoSandbox";
 import { PcpCategorySummary, PcpQueueTable } from "./components/PcpQueueTable";
 import { RegistryPanel, RegistryTab } from "./components/RegistryPanel";
 import { DailyLaunches, Metric } from "./components/DailyLaunches";
@@ -111,12 +148,16 @@ const NAV_ITEMS = [
   { name: "Relatórios", icon: ClipboardList },
   { name: "Custos & Insumos", icon: Coins },
   { name: "Cadastros", icon: Settings },
+  { name: "SaaS & White-Label", icon: Building2 },
 ];
 
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [branding, setBranding] = useState<TenantBranding>(() => getActiveTenantBranding());
+  const [tenantCtx, setTenantCtx] = useState<MultiTenantContext>(() => getMultiTenantContext());
+  const [dbSaasTenants, setDbSaasTenants] = useState<SaasTenantRecord[]>([]);
   const [active, setActive] = useState("Visão geral");
   const [rows, setRows] = useState<StorageRow[]>([]);
   const [query, setQuery] = useState("");
@@ -195,17 +236,44 @@ export default function App() {
     setRows(prev => prev.filter(r => r.key !== key));
   }
 
+  async function refreshPlatformTenants() {
+    if (isSandboxMode()) return;
+    const list = await loadPlatformTenantsFromDb();
+    setDbSaasTenants(list);
+  }
+
   async function refresh() {
     setLoading(true);
     setError("");
     try {
-      const [dataRows, loadedInsumos] = await Promise.all([
+      let multiActive = false;
+      if (session?.user?.email && !isSandboxMode()) {
+        const resolved = await resolveTenantSession(session.user.email, session.user.id);
+        multiActive = resolved.multiTenantDbActive;
+        if (resolved.multiTenantDbActive && (resolved.subscriptionBlocked || !resolved.activeMembership)) {
+          loadedMonthsRef.current = new Set();
+          setRows([]);
+          setInsumosList([]);
+          setHasLoadedOnce(true);
+          return;
+        }
+      }
+      const [dataRows, loadedInsumos, dbTenants] = await Promise.all([
         loadRowsRecentes(3),
         loadInsumos().catch(() => [] as Insumo[]),
+        multiActive ? loadPlatformTenantsFromDb() : Promise.resolve([] as SaasTenantRecord[]),
       ]);
       loadedMonthsRef.current = new Set();
       setRows(dataRows);
-      if (loadedInsumos.length > 0) setInsumosList(loadedInsumos);
+      setDbSaasTenants(dbTenants);
+      const brandRow = dataRows.find(r => r.key === TENANT_BRANDING_STORAGE_KEY);
+      if (brandRow) {
+        const parsedBrand = json<Partial<TenantBranding> | null>(brandRow.value, null);
+        if (parsedBrand) {
+          applyTenantBranding(parsedBrand, { persistLocal: !isSandboxMode() });
+        }
+      }
+      setInsumosList(loadedInsumos);
       setHasLoadedOnce(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Erro ao carregar dados do Supabase.");
@@ -256,6 +324,13 @@ export default function App() {
       }
     });
 
+    const unsubBrand = onTenantBrandingChange(nextBrand => {
+      if (activeMount) setBranding(nextBrand);
+    });
+    const unsubTenantCtx = onMultiTenantContextChange(nextCtx => {
+      if (activeMount) setTenantCtx(nextCtx);
+    });
+
     restoreSession()
       .then(restored => {
         if (!activeMount) return;
@@ -268,6 +343,8 @@ export default function App() {
     return () => {
       activeMount = false;
       unsubscribe();
+      unsubBrand();
+      unsubTenantCtx();
     };
   }, []);
 
@@ -383,10 +460,118 @@ export default function App() {
     return parsed.length > 0 ? parsed : DEFAULT_FICHAS_TECNICAS;
   }, [rows]);
 
+  const saasTenants = useMemo(() => {
+    if (tenantCtx.multiTenantDbActive && !isSandboxMode() && dbSaasTenants.length > 0) {
+      return dbSaasTenants.map(t =>
+        t.id === tenantCtx.activeTenantId
+          ? {
+              ...t,
+              maquinasEmUso: data.machines.length,
+              usuariosAtivos: Math.max(t.usuariosAtivos, data.accessProfiles.length),
+            }
+          : t
+      );
+    }
+    const row = rows.find(r => r.key === SAAS_TENANTS_STORAGE_KEY);
+    if (row) {
+      const parsed = json<SaasTenantRecord[]>(row.value, []);
+      if (parsed.length > 0) return parsed;
+    }
+    return createInitialSaasTenants(branding, data.machines.length, data.accessProfiles.length);
+  }, [tenantCtx.multiTenantDbActive, tenantCtx.activeTenantId, dbSaasTenants, rows, branding, data.machines.length, data.accessProfiles.length]);
+
   const permissions = useMemo(
-    () => resolveUserPermissions(session?.user?.email, data.accessProfiles, hasLoadedOnce),
-    [session?.user?.email, data.accessProfiles, hasLoadedOnce]
+    () => resolveUserPermissions(session?.user?.email, data.accessProfiles, hasLoadedOnce, tenantCtx),
+    [session?.user?.email, data.accessProfiles, hasLoadedOnce, tenantCtx]
   );
+
+  function handleSwitchActiveTenant(tenantId: string) {
+    const switched = switchActiveTenant(tenantId);
+    if (!switched) return;
+    loadedMonthsRef.current = new Set();
+    setRows([]);
+    setInsumosList([]);
+    setHasLoadedOnce(false);
+    setSelected(null);
+    setSelectedRecord(null);
+    setTechnicalClosureOrder(null);
+    setEditing(false);
+    setNewOrderOpen(false);
+    setLaunchMachine("Todas");
+    void refresh();
+    setNotice(`Empresa ativa alterada para ${switched.nomeFantasia}.`);
+  }
+
+  function handleEnterSandbox(presetId: string = SANDBOX_PRESETS[0].id) {
+    const preset = enterSandboxMode(presetId);
+    setBranding(preset.branding);
+    createDemoSession();
+    setSelected(null);
+    setSelectedRecord(null);
+    setNotice(`Modo Demonstração Comercial ativado (${preset.label}) com dados fictícios isolados.`);
+  }
+
+  function handleSwitchSandboxPreset(presetId: string) {
+    const preset = switchSandboxPreset(presetId);
+    setBranding(preset.branding);
+    setSelected(null);
+    void refresh();
+    setNotice(`Identidade da demonstração alternada para ${preset.branding.nomeFantasia}.`);
+  }
+
+  function handleExitSandbox() {
+    exitSandboxMode();
+    applyTenantBranding(DEFAULT_TENANT_BRANDING);
+    setSelected(null);
+    void signOut();
+  }
+
+  async function handleSaveBranding(next: TenantBranding) {
+    const source = rows.find(r => r.key === TENANT_BRANDING_STORAGE_KEY);
+    setSaving(true);
+    setNotice("");
+    try {
+      await saveTenantBranding(next, source?.updated_at || undefined);
+      await syncTenantBrandingToDb(next);
+      upsertLocalRow(TENANT_BRANDING_STORAGE_KEY, next, new Date().toISOString());
+      applyTenantBranding(next, { persistLocal: !isSandboxMode() });
+      setNotice("Identidade White-Label atualizada com sucesso.");
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : "Erro ao salvar identidade White-Label.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSaveTenants(next: SaasTenantRecord[]) {
+    const source = rows.find(r => r.key === SAAS_TENANTS_STORAGE_KEY);
+    setSaving(true);
+    setNotice("");
+    try {
+      await saveSaasTenantsRegistry(next, source?.updated_at || undefined);
+      upsertLocalRow(SAAS_TENANTS_STORAGE_KEY, next, new Date().toISOString());
+      setNotice("Cadastro de empresas SaaS atualizado com sucesso.");
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : "Erro ao salvar empresas SaaS.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSeedFlexiblePackage() {
+    setSaving(true);
+    setNotice("");
+    try {
+      await Promise.all(DEFAULT_CUSTOS_SETORES.map(c => saveCustoSetor(c)));
+      await saveFichasTecnicas(DEFAULT_FICHAS_TECNICAS);
+      upsertLocalRow("config:fichas_tecnicas", DEFAULT_FICHAS_TECNICAS, new Date().toISOString());
+      setNotice("Pacote inicial de embalagens flexíveis (custos por setor e fichas técnicas) implantado com sucesso.");
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : "Erro ao implantar pacote inicial.");
+    } finally {
+      setSaving(false);
+    }
+  }
 
   function syncSheetDependencies() {
     void loadInsumos().then(list => {
@@ -741,7 +926,7 @@ export default function App() {
       timeZone: "America/Fortaleza",
     })}<br>${queue.length} pedido(s) na fila</div></header><section class="category-summary"><div class="category-heading"><span>Resumo por categoria</span><strong>Total geral: ${safe(
       totalKg.toLocaleString("pt-BR", { maximumFractionDigits: 2 })
-    )} kg · ${queue.length} pedido(s)</strong></div><div class="category-grid">${categoryCards}</div></section><table><thead><tr><th>Ordem</th><th>Data pedido</th><th>OP</th><th>Cliente</th><th>Descrição</th><th>Qtd.</th><th>Qtd. produzida</th><th>Status</th></tr></thead><tbody>${body}</tbody></table><footer><span>FORPACK · GUAIÚBA · PAINEL DE PRODUÇÃO</span><span>Sequência oficial da máquina no momento da emissão</span></footer></body></html>`);
+    )} kg · ${queue.length} pedido(s)</strong></div><div class="category-grid">${categoryCards}</div></section><table><thead><tr><th>Ordem</th><th>Data pedido</th><th>OP</th><th>Cliente</th><th>Descrição</th><th>Qtd.</th><th>Qtd. produzida</th><th>Status</th></tr></thead><tbody>${body}</tbody></table><footer><span>${safe(formatTenantHeaderIdentity(branding))} · PAINEL DE PRODUÇÃO</span><span>Sequência oficial da máquina no momento da emissão</span></footer></body></html>`);
     printDocument.close();
     window.setTimeout(() => {
       printWindow.focus();
@@ -794,7 +979,7 @@ export default function App() {
       { timeZone: "America/Fortaleza" }
     )}<br>${queue.length} pedido(s) no filtro</div></header><section class="summary"><p><span>Resumo por categoria</span><strong>Total geral: ${safe(
       totalKg.toLocaleString("pt-BR", { maximumFractionDigits: 2 })
-    )} kg · ${queue.length} pedido(s)</strong></p><div class="grid">${cards}</div></section><table><thead><tr><th>Data pedido</th><th>Pedido</th><th>OP</th><th>Cliente</th><th>Descrição</th><th>Categoria</th><th>Qtd.</th><th>Status</th></tr></thead><tbody>${body}</tbody></table><footer><span>FORPACK · GUAIÚBA · PAINEL DE PRODUÇÃO</span><span>Fila conforme filtros no momento da emissão</span></footer></body></html>`);
+    )} kg · ${queue.length} pedido(s)</strong></p><div class="grid">${cards}</div></section><table><thead><tr><th>Data pedido</th><th>Pedido</th><th>OP</th><th>Cliente</th><th>Descrição</th><th>Categoria</th><th>Qtd.</th><th>Status</th></tr></thead><tbody>${body}</tbody></table><footer><span>${safe(formatTenantHeaderIdentity(branding))} · PAINEL DE PRODUÇÃO</span><span>Fila conforme filtros no momento da emissão</span></footer></body></html>`);
     printDocument.close();
     window.setTimeout(() => {
       printWindow.focus();
@@ -1088,6 +1273,7 @@ export default function App() {
     setNotice("");
     try {
       await saveAccessProfiles(profiles, source?.updated_at || undefined);
+      await syncTenantMembersFromProfiles(profiles);
       upsertLocalRow(ACCESS_STORAGE_KEY, profiles, new Date().toISOString());
       setNotice("Acessos & Setores atualizados com sucesso.");
     } catch (e) {
@@ -1101,16 +1287,24 @@ export default function App() {
     return (
       <main className="h-screen w-screen bg-[radial-gradient(circle_at_82%_48%,#0746b8_0%,#032774_42%,#00164d_100%)] flex flex-col items-center justify-center p-4 text-slate-200">
         <div className="flex items-center gap-4 mb-3">
-          <span className="w-12 h-12 rounded-2xl bg-[linear-gradient(145deg,#1685ff_0%,#0047e0_100%)] text-white font-extrabold text-xl flex items-center justify-center shadow-[0_12px_30px_rgba(0,95,255,0.45)]">
-            FP
-          </span>
+          {branding.logoDataUrl ? (
+            <img
+              src={branding.logoDataUrl}
+              alt={branding.nomeFantasia}
+              className="w-12 h-12 rounded-2xl object-contain bg-white p-1.5 shadow-[0_12px_30px_rgba(0,95,255,0.45)]"
+            />
+          ) : (
+            <span className="w-12 h-12 rounded-2xl bg-[linear-gradient(145deg,#1685ff_0%,#0047e0_100%)] text-white font-extrabold text-xl flex items-center justify-center shadow-[0_12px_30px_rgba(0,95,255,0.45)]">
+              {branding.sigla}
+            </span>
+          )}
           <span aria-hidden="true" className="w-[1.5px] h-10 bg-white/75 rounded-full" />
           <div>
             <strong className="block text-2xl font-extrabold text-white tracking-[0.02em] leading-none">
-              FORPACK
+              {branding.nomeFantasia}
             </strong>
             <small className="block text-[11px] font-bold tracking-[0.22em] text-[#4ea3ff] mt-1">
-              GESTÃO INDUSTRIAL
+              {branding.subtitulo}
             </small>
           </div>
         </div>
@@ -1120,23 +1314,35 @@ export default function App() {
   }
 
   if (!session) {
-    return <LoginScreen onLoginSuccess={setSession} />;
+    return <LoginScreen onLoginSuccess={setSession} onEnterSandbox={() => handleEnterSandbox()} />;
   }
 
   if (hasLoadedOnce && permissions.blocked) {
+    const activeOtherMemberships = tenantCtx.memberships.filter(
+      m => m.tenantId !== tenantCtx.activeTenantId && (m.statusAssinatura === "ATIVO" || m.statusAssinatura === "TRIAL")
+    );
     return (
       <main className="h-screen w-screen bg-[#06142f] bg-[radial-gradient(ellipse_at_15%_45%,#0753a8_0%,transparent_42%),radial-gradient(ellipse_at_90%_10%,#0649a9_0%,transparent_38%),linear-gradient(120deg,#07162e,#03102a_60%,#071d49)] flex items-center justify-center p-5">
-        <section className="w-full max-w-[500px] bg-white rounded-2xl shadow-2xl border-t-4 border-t-amber-500 p-8 text-center space-y-4">
+        <section className="w-full max-w-[520px] bg-white rounded-2xl shadow-2xl border-t-4 border-t-amber-500 p-8 text-center space-y-4">
           <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center">
             <ShieldAlert size={28} />
           </div>
           <h1 className="text-xl font-extrabold text-slate-900">
-            {permissions.unregistered ? "Acesso aguardando vinculação" : "Acesso desativado"}
+            {tenantCtx.subscriptionBlocked
+              ? `Assinatura ${tenantCtx.subscriptionStatus === "SUSPENSO" ? "suspensa" : "pendente"}`
+              : permissions.unregistered
+              ? "Acesso aguardando vinculação"
+              : "Acesso desativado"}
           </h1>
           <p className="text-sm text-slate-600 leading-relaxed">
-            {permissions.unregistered ? (
+            {tenantCtx.subscriptionBlocked ? (
               <>
-                O usuário <strong>{session.user.email}</strong> está autenticado, mas ainda não foi vinculado a nenhum setor em{" "}
+                A planta <strong>{tenantCtx.activeMembership?.nomeFantasia || branding.nomeFantasia}</strong> está com a assinatura{" "}
+                <strong>{tenantCtx.subscriptionStatus}</strong>. Regularize o plano para liberar os apontamentos.
+              </>
+            ) : permissions.unregistered ? (
+              <>
+                O usuário <strong>{session.user.email}</strong> está autenticado, mas ainda não foi vinculado a nenhuma fábrica ou setor em{" "}
                 <strong>Cadastros → Acessos &amp; Setores</strong>. Peça ao supervisor para liberar o acesso.
               </>
             ) : (
@@ -1145,6 +1351,20 @@ export default function App() {
               </>
             )}
           </p>
+          {activeOtherMemberships.length > 0 && (
+            <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+              {activeOtherMemberships.map(m => (
+                <button
+                  key={m.tenantId}
+                  type="button"
+                  onClick={() => handleSwitchActiveTenant(m.tenantId)}
+                  className="px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-xs cursor-pointer transition"
+                >
+                  Acessar {m.nomeFantasia}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="pt-2 flex items-center justify-center gap-3">
             <button
               type="button"
@@ -1171,10 +1391,20 @@ export default function App() {
     <main className="app-shell">
       <aside className={`sidebar ${menu ? "open" : ""}`}>
         <div className="brand">
-          <span className="brand-mark">FP</span>
+          {branding.logoDataUrl ? (
+            <img
+              src={branding.logoDataUrl}
+              alt={branding.nomeFantasia}
+              className="brand-mark object-contain bg-white p-0.5"
+            />
+          ) : (
+            <span className="brand-mark" style={{ background: branding.corPrimaria }}>
+              {branding.sigla}
+            </span>
+          )}
           <div>
-            <strong>FORPACK</strong>
-            <small>GESTÃO INDUSTRIAL</small>
+            <strong>{branding.nomeFantasia}</strong>
+            <small>{branding.subtitulo}</small>
           </div>
         </div>
         <nav>
@@ -1196,7 +1426,8 @@ export default function App() {
           })}
         </nav>
         <div className="sidebar-foot">
-          <span className="online-dot" /> Dados reais conectados
+          <span className="online-dot" style={isSandboxMode() ? { background: "#f59e0b" } : undefined} />{" "}
+          {isSandboxMode() ? "Modo Demo Sandbox" : "Dados reais conectados"}
           <small>{rows.length ? `${rows.length} registros sincronizados` : "Sincronizando..."}</small>
         </div>
       </aside>
@@ -1211,6 +1442,20 @@ export default function App() {
             Operação <span>/</span> {active}
           </div>
           <div className="sync">
+            {!isSandboxMode() && tenantCtx.multiTenantDbActive && tenantCtx.memberships.length > 1 && (
+              <select
+                aria-label="Selecionar fábrica ativa"
+                value={tenantCtx.activeTenantId || ""}
+                onChange={e => handleSwitchActiveTenant(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-800 font-bold text-xs cursor-pointer"
+              >
+                {tenantCtx.memberships.map(m => (
+                  <option key={m.tenantId} value={m.tenantId}>
+                    {m.nomeFantasia} ({m.role})
+                  </option>
+                ))}
+              </select>
+            )}
             <button className="secondary" onClick={refresh} disabled={loading}>
               <RotateCw size={13} className={loading ? "spin" : ""} style={{ marginRight: 6 }} />
               {loading ? "Sincronizando" : "Atualizar dados"}
@@ -1222,26 +1467,68 @@ export default function App() {
             </div>
             <button
               type="button"
-              onClick={() => void signOut()}
+              onClick={() => {
+                if (isSandboxMode()) {
+                  handleExitSandbox();
+                } else {
+                  void signOut();
+                }
+              }}
               className="secondary inline-flex items-center gap-1.5"
               title="Encerrar sessão neste terminal"
             >
               <LogOut size={14} />
-              <span>Sair</span>
+              <span>{isSandboxMode() ? "Sair da Demo" : "Sair"}</span>
             </button>
           </div>
         </header>
 
-        <div className="workspace">
+        {isSandboxMode() && (
+          <div className="bg-amber-50 border-b border-amber-200 px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-amber-950 font-semibold">
+              <FlaskConical size={15} className="text-amber-600 shrink-0" />
+              <span>
+                <strong>MODO DEMONSTRAÇÃO COMERCIAL (SANDBOX ISOLADO):</strong> Nenhuma alteração aqui afeta o banco de produção.
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-amber-800 font-bold">Fábrica modelo:</span>
+              <select
+                value={getActiveSandboxPresetId()}
+                onChange={e => handleSwitchSandboxPreset(e.target.value)}
+                className="px-2.5 py-1 rounded-lg border border-amber-300 bg-white text-slate-900 font-bold text-xs cursor-pointer"
+              >
+                {SANDBOX_PRESETS.map(p => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleExitSandbox}
+                className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs cursor-pointer transition"
+              >
+                Voltar ao Login Real
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="workspace" key={tenantCtx.activeTenantId || branding.tenantId}>
           {notice && (
-            <div className={`notice ${/^(Pedido|Produção|OP|Ficha|Formulação|Sequência|Cadastro|Máquina|Acessos|Nova revisão)/.test(notice) ? "success" : "failure"}`}>
+            <div className={`notice ${/^(Pedido|Produção|OP|Ficha|Formulação|Sequência|Cadastro|Máquina|Acessos|Nova revisão|Identidade|Pacote|Modo Demonstração|Empresa|Fábrica)/.test(notice) ? "success" : "failure"}`}>
               <span>{notice}</span>
               <button onClick={() => setNotice("")}>×</button>
             </div>
           )}
           <div className="page-heading">
             <div>
-              <p className="eyebrow">DADOS REAIS · SUPABASE</p>
+              <p className="eyebrow">
+                {isSandboxMode()
+                  ? `SANDBOX DEMO · ${branding.nomeFantasia}`
+                  : `DADOS REAIS · ${branding.nomeFantasia}`}
+              </p>
               <h1>
                 {active === "Visão geral"
                   ? "Painel mensal de produção"
@@ -1263,6 +1550,8 @@ export default function App() {
                   ? "Custos por setor & matérias-primas"
                   : active === "Cadastros"
                   ? "Cadastros operacionais"
+                  : active === "SaaS & White-Label"
+                  ? "Plataforma SaaS & White-Label"
                   : "Pedidos e ordens de produção"}
               </h1>
               <p>
@@ -1286,6 +1575,8 @@ export default function App() {
                   ? "Gestão de matérias-primas, estoque de resinas/tintas, taxas de hora-máquina e fichas técnicas."
                   : active === "Cadastros"
                   ? "Mantenha as listas usadas nos formulários de pedidos e apontamentos."
+                  : active === "SaaS & White-Label"
+                  ? "Personalize a marca da fábrica, implante novos clientes de embalagens flexíveis, demonstre no Sandbox e exporte o SQL Multi-Tenant."
                   : "Acompanhe o avanço real de cada pedido, do mais antigo ao mais novo."}
               </p>
             </div>
@@ -1361,7 +1652,7 @@ export default function App() {
               onOrder={setMonthlyOrder}
             />
           ) : (
-            !["Relatórios", "Cadastros", "Central de prazos", "Custos & Insumos"].includes(active) && (
+            !["Relatórios", "Cadastros", "Central de prazos", "Custos & Insumos", "SaaS & White-Label"].includes(active) && (
               <section className="metrics">
                 <Metric label="Pedidos ativos" value={metrics.active} detail="Exclui OPs finalizadas" tone="blue" />
                 <Metric label="Em produção" value={metrics.producing} detail="Alguma etapa em andamento" tone="green" />
@@ -1372,7 +1663,30 @@ export default function App() {
           )}
 
           {active === "Custos & Insumos" && permissions.canViewCosts ? (
-            <CostAndSuppliesView orders={data.orders} records={data.records} machines={data.machines} />
+            <CostAndSuppliesView
+              orders={data.orders}
+              records={data.records}
+              machines={data.machines}
+            />
+          ) : active === "SaaS & White-Label" && permissions.canManageAccess ? (
+            <SaasPlatformPanel
+              branding={branding}
+              tenants={saasTenants}
+              machines={data.machines}
+              accessProfiles={data.accessProfiles}
+              fichasCount={fichasBom.length}
+              saving={saving}
+              activeTenantId={tenantCtx.activeTenantId}
+              multiTenantDbActive={tenantCtx.multiTenantDbActive}
+              onSaveBranding={handleSaveBranding}
+              onSaveTenants={handleSaveTenants}
+              onSwitchTenant={handleSwitchActiveTenant}
+              onRefreshTenants={refreshPlatformTenants}
+              onEnterSandbox={handleEnterSandbox}
+              onExitSandbox={handleExitSandbox}
+              onNavigate={navigate}
+              onSeedFlexiblePackage={handleSeedFlexiblePackage}
+            />
           ) : active === "Cadastros" && permissions.canManageRegistries ? (
             <RegistryPanel
               kind={registryKind}
@@ -1391,7 +1705,7 @@ export default function App() {
               onSaveAccessProfiles={updateAccessProfiles}
             />
           ) : (
-            !["Visão geral", "Central de prazos", "Lançamentos", "Relatório diário", "Painel mensal", "Custos & Insumos"].includes(active) && (
+            !["Visão geral", "Central de prazos", "Lançamentos", "Relatório diário", "Painel mensal", "Custos & Insumos", "SaaS & White-Label"].includes(active) && (
               <section className="panel">
                 <div className="panel-head">
                   {active === "Pedidos / OP" && (

@@ -1,4 +1,5 @@
 import { Order, Production, Machine, Totals, ProductCategory, PRODUCT_CATEGORIES, SECTORS, PaleteRomaneio } from "../types/forpack";
+import { getActiveTenantBranding } from "../services/tenantService";
 
 export function json<T>(value: string, fallback: T): T {
   try {
@@ -451,7 +452,7 @@ export function findOrderForPalete(
     id: palete.opId || palete.numeroOp || `op-${palete.id}`,
     numeroOp: palete.numeroOp || palete.numeroPedido || palete.opId || "",
     numeroPedido: palete.numeroPedido || "",
-    cliente: palete.cliente || "Cliente Forpack",
+    cliente: palete.cliente || `Cliente ${getActiveTenantBranding().nomeFantasia}`,
     descricaoItem: palete.descricaoItem || "Produto Acabado",
     quantidade: "0",
     data: palete.data || new Date().toISOString().split("T")[0],
@@ -573,7 +574,7 @@ export function findOrderForRecord(
       numeroOp: record.idPedido?.replace(/^(OP|PED)\s*#?/i, "").trim() || "",
       numeroPedido: record.idPedido?.replace(/^(OP|PED)\s*#?/i, "").trim() || "",
       data: record.dataProducao || new Date().toISOString().slice(0, 10),
-      cliente: record.cliente || "Cliente Forpack",
+      cliente: record.cliente || `Cliente ${getActiveTenantBranding().nomeFantasia}`,
       descricaoItem: record.descricaoItem || "Produto em Produção",
       quantidade: record.qtdProduzido || "0",
       maquinaId: record.maquinaId || "",

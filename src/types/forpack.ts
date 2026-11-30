@@ -124,6 +124,10 @@ export type OpFichaLaminacao = {
   estruturaFilmes?: string;
   adesivo?: string;
   gramaturaAdesivoGm2?: number;
+  gramaturaTotalGm2?: number;
+  larguraBobinaMm?: number;
+  pesoBobinaKg?: number;
+  comprimentoBobinaM?: number;
   tempoCuraHoras?: number;
   velocidadePlanejadaKgH?: number;
   observacoes?: string;

@@ -2,6 +2,7 @@ import React from "react";
 import { Printer, Download, Pencil } from "lucide-react";
 import { Production, Order, Machine, SECTORS } from "../types/forpack";
 import { date, number } from "../utils/formatters";
+import { formatTenantHeaderIdentity } from "../services/tenantService";
 
 export function OrderWeightBalance({
   records,
@@ -300,7 +301,7 @@ export function MonthlyProductionReport({
     <section className="monthly-report">
       <header className="monthly-print-heading">
         <div>
-          <strong>FORPACK · GUAIÚBA</strong>
+          <strong>{formatTenantHeaderIdentity()}</strong>
           <span>Relatório mensal de produção</span>
         </div>
         <div>
@@ -489,7 +490,7 @@ export function MonthlyProductionReport({
         </div>
       </article>
       <footer className="monthly-report-footer">
-        <span>FORPACK · GUAIÚBA — Painel de Produção</span>
+        <span>{formatTenantHeaderIdentity()} — Painel de Produção</span>
         <strong>
           Período: {date(start)} a {date(end)} · {records.length} registro(s)
         </strong>

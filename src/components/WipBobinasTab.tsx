@@ -14,6 +14,7 @@ import {
   saveMovimentacaoEstoque,
   syncPaletesExtrusaoToWip,
 } from "../services/supabaseApi";
+import { getActiveTenantBranding } from "../services/tenantService";
 import {
   Package,
   Layers,
@@ -1061,7 +1062,7 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
                 <div className="flex items-center justify-between border-b-2 border-slate-800 pb-3">
                   <div>
                     <span className="text-xs font-black tracking-widest text-slate-900 uppercase">
-                      FORPACK EMBALAGENS
+                      {getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia}
                     </span>
                     <h4 className="text-base font-black text-indigo-900">
                       CONTROLE DE BOBINA INTERMEDIÁRIA
@@ -1099,7 +1100,7 @@ export function WipBobinasTab({ onShowNotification }: WipBobinasTabProps) {
                   <div className="col-span-2">
                     <span className="text-slate-500 block text-[10px] uppercase font-bold">Cliente</span>
                     <span className="font-bold text-slate-800 text-xs truncate block">
-                      {opMap.get(etiquetaBobina.op_id)?.cliente || "Cliente Forpack"}
+                      {opMap.get(etiquetaBobina.op_id)?.cliente || `Cliente ${getActiveTenantBranding().nomeFantasia}`}
                     </span>
                   </div>
                   <div className="col-span-2">

@@ -22,6 +22,7 @@ import {
 import { PaleteRomaneioModal, printOfficialRomaneio, isBobinaMatchOrder, doesBobinaMatchSector } from "./PaleteRomaneioModal";
 import { PaletesListView } from "./PaletesListView";
 import { getEffectiveOrderDimensions } from "../services/opTechnicalSheetService";
+import { getActiveTenantBranding, getTenantStorageKey } from "../services/tenantService";
 import {
   FileText,
   ArrowUpRight,
@@ -405,21 +406,41 @@ export function DailyLaunches({
   // Base de registros a ser considerada
   const productionRecords = allRecords && allRecords.length ? allRecords : records;
 
-  // Armazena a OP selecionada/ativa pelo operador para cada máquina (persistido no navegador)
-  const [userMachineActiveOrders, setUserMachineActiveOrders] = useState<Record<string, string>>(() => {
+  // Armazena a OP selecionada/ativa pelo operador para cada máquina (com data para não ficar obsoleta entre dias)
+  type ManualMachineOrderEntry = {
+    orderId: string;
+    date: string;
+    updatedAt: string;
+  };
+
+  const [userMachineActiveOrders, setUserMachineActiveOrders] = useState<
+    Record<string, ManualMachineOrderEntry | string>
+  >(() => {
     try {
-      const saved = localStorage.getItem("forpack_machine_active_orders");
+      const saved = localStorage.getItem(getTenantStorageKey("forpack_machine_active_orders"));
       return saved ? JSON.parse(saved) : {};
     } catch {
       return {};
     }
   });
 
-  const setUserActiveOrderForMachine = (machineId: string, orderId: string) => {
+  const getActiveManualEntry = (machineId: string): ManualMachineOrderEntry | null => {
+    const raw = userMachineActiveOrders[machineId];
+    if (!raw || typeof raw === "string") return null;
+    if (raw.date !== selectedDate || !raw.orderId) return null;
+    return raw;
+  };
+
+  const setUserActiveOrderForMachine = (machineId: string, orderId: string, dateOverride?: string) => {
+    const entry: ManualMachineOrderEntry = {
+      orderId,
+      date: dateOverride || selectedDate,
+      updatedAt: new Date().toISOString(),
+    };
     setUserMachineActiveOrders(prev => {
-      const updated = { ...prev, [machineId]: orderId };
+      const updated = { ...prev, [machineId]: entry };
       try {
-        localStorage.setItem("forpack_machine_active_orders", JSON.stringify(updated));
+        localStorage.setItem(getTenantStorageKey("forpack_machine_active_orders"), JSON.stringify(updated));
       } catch {}
       return updated;
     });
@@ -430,7 +451,7 @@ export function DailyLaunches({
       const updated = { ...prev };
       delete updated[machineId];
       try {
-        localStorage.setItem("forpack_machine_active_orders", JSON.stringify(updated));
+        localStorage.setItem(getTenantStorageKey("forpack_machine_active_orders"), JSON.stringify(updated));
       } catch {}
       return updated;
     });
@@ -488,107 +509,81 @@ export function DailyLaunches({
     return map;
   }, [machines, orders]);
 
-  // Localiza com máxima fidelidade a OP que REALMENTE está sendo produzida no momento na máquina
-  // Prioridade:
-  // 1) Apontamentos de produção mais recentes feitos nesta máquina (chão de fábrica real onde estão sendo feitos os lançamentos)
-  // 2) Palete aberto em montagem nesta máquina agora
-  // 3) Seleção manual expressa do operador para a máquina
-  // 4) OP na fila com status "EM PRODUÇÃO"
-  // 5) Fila programada do PCP (queue[0])
-  // 6) Qualquer OP ativa desta máquina
+  // Identifica apenas a OP que REALMENTE está em produção nesta máquina no momento:
+  // 1) Seleção manual explícita feita hoje pelo operador (se mais recente que o palete aberto)
+  // 2) Palete/Lote aberto (status === "ABERTO", EM MONTAGEM) nesta máquina agora
+  // 3) Apontamentos lançados na data selecionada (selectedDate) para uma OP não finalizada
+  // Máquinas sem palete aberto, sem produção na data e sem seleção manual ficam DISPONÍVEIS.
   const getCurrentlyProducedOrder = (
     machine: Machine,
-    queue: Order[],
-    userSelectedOrderId?: string
+    _queue: Order[],
+    manualEntry: ManualMachineOrderEntry | null
   ): {
     order: Order | null;
-    source: "apontamento" | "palete" | "manual" | "fila" | "nenhuma";
+    source: "apontamento" | "palete" | "manual" | "nenhuma";
     latestRecord?: Production | null;
   } => {
-    // Todos os apontamentos vinculados a esta máquina, ordenados cronologicamente pelo mais recente
-    const machineRecords = productionRecords
-      .filter(r => isMachineMatch(r.maquinaId, machine) && (!!r.idPedido || !!r.cliente))
+    const machineTodayRecords = productionRecords
+      .filter(
+        r =>
+          isMachineMatch(r.maquinaId, machine) &&
+          r.dataProducao === selectedDate &&
+          (!!r.idPedido || !!r.cliente)
+      )
       .sort((a, b) => {
         const aTime = a._updatedAt || a.dataProducao || "";
         const bTime = b._updatedAt || b.dataProducao || "";
         return bTime.localeCompare(aTime);
       });
 
-    // 1. PRIORIDADE MÁXIMA: Último apontamento de produção lançado nesta máquina!
-    // Se foram feitos lançamentos, a OP onde os lançamentos estão sendo feitos é a que deve aparecer no card.
-    if (machineRecords.length > 0) {
-      for (const rec of machineRecords) {
-        const recOrder = findOrderForRecord(orders, rec);
-        if (recOrder) {
-          // Se houver seleção manual antiga do usuário mas houver lançamentos recentes,
-          // respeitamos a manual apenas se ela coincidir com o pedido ou se não houver conflito
-          if (!userSelectedOrderId || isOrderMatch(userSelectedOrderId, recOrder)) {
-            return { order: recOrder, source: "apontamento", latestRecord: rec };
-          }
-        }
-      }
-    }
-
-    // 2. Se há um palete aberto (EM MONTAGEM) nesta máquina agora
     const openPalete = allPaletes
       .filter(p => p.status === "ABERTO" && isMachineMatch(p.maquinaId || p.maquinaNome, machine))
-      .sort((a, b) => (b.updated_at || b.created_at || "").localeCompare(a.updated_at || a.created_at || ""))[0];
+      .sort((a, b) =>
+        (b.updated_at || b.created_at || b.data || "").localeCompare(
+          a.updated_at || a.created_at || a.data || ""
+        )
+      )[0];
 
-    if (openPalete) {
-      const paleteOrder = findOrderForPalete(orders, openPalete);
-      if (paleteOrder) {
-        return { order: paleteOrder, source: "palete", latestRecord: machineRecords[0] || null };
+    const paleteOrder = openPalete ? findOrderForPalete(orders, openPalete) : null;
+    const openPaleteTime = openPalete
+      ? openPalete.updated_at || openPalete.created_at || openPalete.data || ""
+      : "";
+
+    const manualOrder = manualEntry
+      ? orders.find(
+          o =>
+            isOrderMatch(manualEntry.orderId, o) &&
+            group(o.statusProducao) !== "Finalizado"
+        ) || null
+      : null;
+
+    // 1. Seleção manual expressa do operador hoje (somente se não houver palete aberto mais recente)
+    if (manualOrder && (!paleteOrder || manualEntry!.updatedAt > openPaleteTime)) {
+      return {
+        order: manualOrder,
+        source: "manual",
+        latestRecord: machineTodayRecords[0] || null,
+      };
+    }
+
+    // 2. Palete / Lote aberto (EM MONTAGEM) nesta máquina agora
+    if (paleteOrder) {
+      return {
+        order: paleteOrder,
+        source: "palete",
+        latestRecord: machineTodayRecords[0] || null,
+      };
+    }
+
+    // 3. Apontamentos registrados na data selecionada para esta máquina (OP ainda ativa)
+    for (const rec of machineTodayRecords) {
+      const recOrder = findOrderForRecord(orders, rec);
+      if (recOrder && group(recOrder.statusProducao) !== "Finalizado") {
+        return { order: recOrder, source: "apontamento", latestRecord: rec };
       }
     }
 
-    // 3. Seleção manual expressa do operador para esta máquina
-    if (userSelectedOrderId) {
-      const selected = orders.find(o => isOrderMatch(userSelectedOrderId, o));
-      if (selected) {
-        return { order: selected, source: "manual", latestRecord: machineRecords[0] || null };
-      }
-    }
-
-    // Se havia apontamento mas diferia da seleção manual antiga que não foi encontrada:
-    if (machineRecords.length > 0) {
-      const fallbackRecOrder = findOrderForRecord(orders, machineRecords[0]);
-      if (fallbackRecOrder) {
-        return { order: fallbackRecOrder, source: "apontamento", latestRecord: machineRecords[0] };
-      }
-    }
-
-    // 4. Último palete fechado nesta máquina
-    const lastClosedPalete = allPaletes
-      .filter(p => p.status === "FECHADO" && isMachineMatch(p.maquinaId || p.maquinaNome, machine))
-      .sort((a, b) => (b.updated_at || b.fechado_em || "").localeCompare(a.updated_at || a.fechado_em || ""))[0];
-
-    if (lastClosedPalete) {
-      const paleteOrder = findOrderForPalete(orders, lastClosedPalete);
-      if (paleteOrder && group(paleteOrder.statusProducao) !== "Finalizado") {
-        return { order: paleteOrder, source: "palete", latestRecord: machineRecords[0] || null };
-      }
-    }
-
-    // 5. Se houver OP na fila com status "EM PRODUÇÃO"
-    const inProdOrder = queue.find(o => isOrderInProduction(o));
-    if (inProdOrder) {
-      return { order: inProdOrder, source: "fila", latestRecord: machineRecords[0] || null };
-    }
-
-    // 6. Fila programada do PCP (queue[0])
-    if (queue.length > 0) {
-      return { order: queue[0], source: "fila", latestRecord: machineRecords[0] || null };
-    }
-
-    // 7. Qualquer OP ativa desta máquina
-    const assigned = orders.find(
-      o => isMachineMatch(o.maquinaId, machine) && group(o.statusProducao) !== "Finalizado"
-    );
-    if (assigned) {
-      return { order: assigned, source: "fila", latestRecord: machineRecords[0] || null };
-    }
-
-    return { order: null, source: "nenhuma", latestRecord: machineRecords[0] || null };
+    return { order: null, source: "nenhuma", latestRecord: null };
   };
 
   const candidateOrders = useMemo(() => {
@@ -653,7 +648,7 @@ export function DailyLaunches({
       const q = searchQuery.toLowerCase().trim();
       list = list.filter(m => {
         const queue = machineQueues.get(m.id) || [];
-        const { order: activeOrder } = getCurrentlyProducedOrder(m, queue, userMachineActiveOrders[m.id]);
+        const { order: activeOrder } = getCurrentlyProducedOrder(m, queue, getActiveManualEntry(m.id));
         const matchMachine = m.name.toLowerCase().includes(q) || m.setor.toLowerCase().includes(q);
         const matchOrder = activeOrder && (
           (activeOrder.numeroOp || "").toLowerCase().includes(q) ||
@@ -664,8 +659,12 @@ export function DailyLaunches({
         return matchMachine || matchOrder;
       });
     }
-    return list;
-  }, [machines, activeSector, searchQuery, machineQueues, userMachineActiveOrders, allPaletes, productionRecords, selectedDate]);
+    return [...list].sort((a, b) => {
+      const aActive = getCurrentlyProducedOrder(a, machineQueues.get(a.id) || [], getActiveManualEntry(a.id)).order ? 1 : 0;
+      const bActive = getCurrentlyProducedOrder(b, machineQueues.get(b.id) || [], getActiveManualEntry(b.id)).order ? 1 : 0;
+      return bActive - aActive;
+    });
+  }, [machines, activeSector, searchQuery, machineQueues, userMachineActiveOrders, allPaletes, productionRecords, selectedDate, orders]);
 
   // Encontrar Order de um registro
   const orderOf = (record: Production) =>
@@ -738,8 +737,8 @@ export function DailyLaunches({
     const seq = String(existingBobinasCount + 1).padStart(2, "0");
     const suggestedBobina = opNumber ? `BOB-${opNumber}-${seq}` : `BOB-${Date.now().toString().slice(-4)}`;
 
-    // Prioriza dimensões da Ficha Técnica de Extrusão antes de tentar extrair do texto
-    const dims = getEffectiveOrderDimensions(order);
+    // Prioriza dimensões da Ficha Técnica do setor antes de tentar extrair do texto
+    const dims = getEffectiveOrderDimensions(order, machine.setor);
     let parsedLargura = dims.larguraMm ? String(dims.larguraMm) : "";
     let parsedEspessura = dims.espessuraMicras ? String(dims.espessuraMicras) : "";
     if ((!parsedLargura || !parsedEspessura) && order?.descricaoItem) {
@@ -1050,8 +1049,8 @@ export function DailyLaunches({
         `Apontamento de ${qtd} kg registrado com sucesso na máquina ${machine.name}!${resumoConsumoWip}`
       );
 
-      // Mantém a OP apontada imediatamente visível no card da máquina
-      setUserActiveOrderForMachine(machine.id, selectedOrder.id);
+      // Mantém a OP apontada visível no card da máquina apenas para a data apontada
+      setUserActiveOrderForMachine(machine.id, selectedOrder.id, formData.dataProducao);
 
       setActiveModal(null);
       if (onRefresh) await onRefresh();
@@ -1117,7 +1116,7 @@ export function DailyLaunches({
     <div>
       <div class="header">
         <div>
-          <div class="company">FORPACK EMBALAGENS</div>
+          <div class="company">${getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia}</div>
           <div class="subhead">RASTREABILIDADE DE BOBINA (WIP)</div>
         </div>
         <div style="text-align: right; font-size: 9px; font-weight: bold;">
@@ -1145,7 +1144,7 @@ export function DailyLaunches({
 
       <div class="client-box">
         <span class="field-label">Cliente</span>
-        <div class="field-value" style="font-size: 12px;">${op?.cliente || "FORPACK CLIENTE"}</div>
+        <div class="field-value" style="font-size: 12px;">${op?.cliente || `Cliente ${getActiveTenantBranding().nomeFantasia}`}</div>
         <span class="field-label" style="margin-top: 4px;">Produto / Especificação</span>
         <div style="font-size: 11px; font-weight: 600;">${op?.descricaoItem || "Filme Plástico"}</div>
       </div>
@@ -1332,34 +1331,56 @@ export function DailyLaunches({
         {viewMode === "terminal" && (
           <div>
             {/* Barra de contexto e contador */}
-            <div className="px-5 py-2.5 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between text-xs text-slate-600">
-              <div className="flex items-center gap-2">
-                <span>
-                  Exibindo <strong>{filteredMachines.length}</strong> {filteredMachines.length === 1 ? "máquina" : "máquinas"} {activeSector !== "TODOS" ? `no setor ${activeSector}` : "em todos os setores"}
-                </span>
-                {searchQuery && (
-                  <span className="text-slate-400">
-                    · filtrado por "{searchQuery}"
+            {(() => {
+              const operatingCount = filteredMachines.filter(m => {
+                const q = machineQueues.get(m.id) || [];
+                return !!getCurrentlyProducedOrder(m, q, getActiveManualEntry(m.id)).order;
+              }).length;
+              const idleCount = Math.max(0, filteredMachines.length - operatingCount);
+              return (
+                <div className="px-5 py-2.5 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between gap-2 flex-wrap text-xs text-slate-600">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span>
+                      Exibindo <strong>{filteredMachines.length}</strong> {filteredMachines.length === 1 ? "máquina" : "máquinas"} {activeSector !== "TODOS" ? `no setor ${activeSector}` : "em todos os setores"}
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-semibold">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                      {operatingCount} em operação
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200 text-[11px] font-medium">
+                      {idleCount} {idleCount === 1 ? "disponível" : "disponíveis"}
+                    </span>
+                    {searchQuery && (
+                      <span className="text-slate-400">
+                        · filtrado por "{searchQuery}"
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 hidden sm:inline">
+                    Toque em <strong>Montar Palete</strong> ou <strong>Pesar Lote</strong> para iniciar a pesagem na máquina
                   </span>
-                )}
-              </div>
-              <span className="text-[11px] text-slate-500 hidden sm:inline">
-                Toque em <strong>+ Apontar Produção</strong> para lançar a produção na máquina
-              </span>
-            </div>
+                </div>
+              );
+            })()}
 
             {/* GRID DE CARDS DE MÁQUINAS */}
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5 p-5 sm:p-6 bg-slate-50/40">
               {filteredMachines.map(machine => {
                 const queue = machineQueues.get(machine.id) || [];
+                const manualEntry = getActiveManualEntry(machine.id);
                 const { order: activeOrder, source: activeOrderSource } = getCurrentlyProducedOrder(
                   machine,
                   queue,
-                  userMachineActiveOrders[machine.id]
+                  manualEntry
                 );
                 const hasOrder = !!activeOrder;
-                const isExtrusao = machine.setor.toUpperCase().includes("EXTRUS");
-                const isRebobinadeira = machine.setor.toUpperCase().includes("REBOBIN");
+                const setorUpper = machine.setor.toUpperCase();
+                const isExtrusao = setorUpper.includes("EXTRUS");
+                const isLaminacao = setorUpper.includes("LAMIN");
+                const isImpressao = setorUpper.includes("IMPRESS");
+                const isRebobinadeira = setorUpper.includes("REBOBIN");
+                const isCorteSolda = setorUpper.includes("CORTE") || setorUpper.includes("SOLDA");
+                const isLoteSetor = isExtrusao || isLaminacao || isImpressao;
 
                 // Paletes vinculados a esta máquina (mais recentes primeiro)
                 const machinePaletes = allPaletes
@@ -1400,43 +1421,129 @@ export function DailyLaunches({
                   (sum, r) => sum + number(r.qtdProduzido),
                   0
                 );
-                // Último apontamento registrado na máquina (da data selecionada ou o mais recente geral)
-                const lastRecord = machineTodayRecords[0] || machineAllRecords[0] || null;
 
-                // Progresso da OP ativa nesta máquina (com correspondência estrita por OP/Pedido quando idPedido estiver preenchido)
+                // Apontamentos da OP ativa nesta máquina (evita misturar histórico de OPs anteriores)
+                const activeOrderRecords = activeOrder
+                  ? machineAllRecords.filter(r => {
+                      const hasRecordOrderId = Boolean(r.idPedido && r.idPedido.trim());
+                      if (hasRecordOrderId) {
+                        return isOrderMatch(r.idPedido, activeOrder);
+                      }
+                      return Boolean(
+                        r.cliente &&
+                          activeOrder.cliente &&
+                          r.cliente.trim().toLowerCase() === activeOrder.cliente.trim().toLowerCase() &&
+                          r.descricaoItem &&
+                          activeOrder.descricaoItem &&
+                          r.descricaoItem.trim().toLowerCase() === activeOrder.descricaoItem.trim().toLowerCase()
+                      );
+                    })
+                  : [];
+
+                const activeOrderTodayRecords = activeOrderRecords.filter(
+                  r => r.dataProducao === selectedDate
+                );
+                const lastActiveOrderRecord = activeOrderTodayRecords[0] || activeOrderRecords[0] || null;
+                const lastMachineHistoricalRecord = machineAllRecords[0] || null;
+
+                // Progresso da OP ativa nesta máquina
                 const targetKg = activeOrder ? number(activeOrder.quantidade) : 0;
-                const orderProducedOnMachine = activeOrder
-                  ? productionRecords
-                      .filter(r => {
-                        if (!isMachineMatch(r.maquinaId, machine)) return false;
-                        const hasRecordOrderId = Boolean(r.idPedido && r.idPedido.trim());
-                        if (hasRecordOrderId) {
-                          return isOrderMatch(r.idPedido, activeOrder);
-                        }
-                        return Boolean(
-                          r.cliente &&
-                            activeOrder.cliente &&
-                            r.cliente.trim().toLowerCase() === activeOrder.cliente.trim().toLowerCase() &&
-                            r.descricaoItem &&
-                            activeOrder.descricaoItem &&
-                            r.descricaoItem.trim().toLowerCase() === activeOrder.descricaoItem.trim().toLowerCase()
-                        );
-                      })
-                      .reduce((sum, r) => sum + number(r.qtdProduzido), 0)
-                  : 0;
+                const orderProducedOnMachine = activeOrderRecords.reduce(
+                  (sum, r) => sum + number(r.qtdProduzido),
+                  0
+                );
 
                 const progressPct =
                   targetKg > 0
                     ? Math.min(100, Math.round((orderProducedOnMachine / targetKg) * 100))
                     : 0;
 
+                const renderOrderSelectorPopover = () => (
+                  <div className="p-3 bg-slate-50 border-2 border-blue-400 rounded-lg shadow-md space-y-2 animate-in fade-in-50 duration-150">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold text-slate-900">
+                        {hasOrder ? `Trocar OP em produção na ${machine.name}:` : `Selecionar OP em produção na ${machine.name}:`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChangingOrderMachineId(null);
+                          setQuickOrderFilter("");
+                        }}
+                        className="text-slate-400 hover:text-slate-700 p-0.5 cursor-pointer"
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+
+                    {manualEntry && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearUserActiveOrderForMachine(machine.id);
+                          setChangingOrderMachineId(null);
+                          setQuickOrderFilter("");
+                          notify(`Seleção manual limpa na ${machine.name}.`);
+                        }}
+                        className="w-full text-center py-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition cursor-pointer flex items-center justify-center gap-1"
+                      >
+                        <RotateCcw size={11} />
+                        <span>Limpar Seleção Manual / Restaurar Automático</span>
+                      </button>
+                    )}
+
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                      <input
+                        type="text"
+                        value={quickOrderFilter}
+                        onChange={(e) => setQuickOrderFilter(e.target.value)}
+                        placeholder="Buscar OP, Cliente ou Item..."
+                        className="w-full pl-8 pr-2.5 py-1 text-xs bg-white border border-slate-300 rounded focus:ring-1 focus:ring-blue-500 outline-none"
+                        autoFocus
+                      />
+                    </div>
+
+                    <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 bg-white border border-slate-200 rounded">
+                      {candidateOrders.length === 0 ? (
+                        <p className="p-3 text-center text-xs text-slate-400">Nenhuma OP encontrada</p>
+                      ) : (
+                        candidateOrders.map(ord => {
+                          const isCurrent = activeOrder?.id === ord.id;
+                          return (
+                            <button
+                              key={ord.id}
+                              type="button"
+                              onClick={() => {
+                                setUserActiveOrderForMachine(machine.id, ord.id);
+                                setChangingOrderMachineId(null);
+                                setQuickOrderFilter("");
+                                notify(`OP #${ord.numeroOp || ord.numeroPedido || ord.id} definida como em produção na ${machine.name}!`);
+                              }}
+                              className={`w-full text-left p-2 hover:bg-blue-50/80 transition flex flex-col gap-0.5 cursor-pointer ${
+                                isCurrent ? "bg-blue-50 border-l-4 border-blue-600 font-semibold" : ""
+                              }`}
+                            >
+                              <div className="flex items-center justify-between text-xs">
+                                <span className="font-bold text-blue-700">OP #{ord.numeroOp || ord.numeroPedido || ord.id}</span>
+                                <span className="text-[10px] text-slate-500 truncate max-w-[150px]">{ord.cliente}</span>
+                              </div>
+                              <p className="text-[11px] text-slate-600 truncate">{ord.descricaoItem}</p>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                );
+
                 return (
                   <div
                     key={machine.id}
                     className={`bg-white border rounded-xl p-5 shadow-2xs transition-all flex flex-col justify-between ${
                       hasOrder
-                        ? "border-slate-200/90 hover:border-blue-300 hover:shadow-xs"
-                        : "border-slate-200/70 bg-slate-50/30"
+                        ? "border-emerald-200/90 hover:border-blue-300 hover:shadow-xs"
+                        : "border-slate-200/80 bg-slate-50/40"
                     }`}
                   >
                     <div>
@@ -1464,10 +1571,10 @@ export function DailyLaunches({
                         )}
                       </div>
 
-                      {/* CONTEÚDO CENTRAL: DETALHES DA OP ATIVA */}
+                      {/* CONTEÚDO CENTRAL: DETALHES DA OP EM PRODUÇÃO OU ESTADO DISPONÍVEL */}
                       {hasOrder ? (
                         <div className="py-3.5 space-y-2.5">
-                          {/* OP, ORIGEM E TROCA RÁPIDA DE FILA */}
+                          {/* OP, ORIGEM E TROCA RÁPIDA */}
                           <div className="flex items-center justify-between gap-2 flex-wrap">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <button
@@ -1479,25 +1586,20 @@ export function DailyLaunches({
                                 OP #{activeOrder.numeroOp || activeOrder.numeroPedido || activeOrder.id}
                               </button>
 
-                              {/* Badge indicando a origem da OP em linha */}
+                              {/* Badge indicando como a OP em operação foi detectada */}
                               {activeOrderSource === "apontamento" && (
-                                <span className="text-[9px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-300 px-1.5 py-0.2 rounded" title="Detectado a partir dos lançamentos de produção desta máquina">
+                                <span className="text-[9px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-300 px-1.5 py-0.2 rounded" title="Detectado a partir dos lançamentos de produção desta máquina na data">
                                   ● Em Produção
                                 </span>
                               )}
                               {activeOrderSource === "palete" && (
-                                <span className="text-[9px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.2 rounded" title="Detectado a partir do palete aberto na máquina">
-                                  ● Palete Ativo
+                                <span className="text-[9px] font-bold text-amber-800 bg-amber-100 border border-amber-300 px-1.5 py-0.2 rounded" title="Detectado a partir do lote/palete em montagem na máquina">
+                                  {isLoteSetor ? "● Lote Ativo" : "● Palete Ativo"}
                                 </span>
                               )}
                               {activeOrderSource === "manual" && (
                                 <span className="text-[9px] font-bold text-purple-800 bg-purple-100 border border-purple-300 px-1.5 py-0.2 rounded" title="Definido pelo operador para esta máquina">
                                   ● Em Linha
-                                </span>
-                              )}
-                              {activeOrderSource === "fila" && (
-                                <span className="text-[9px] font-medium text-slate-600 bg-slate-100 border border-slate-300 px-1.5 py-0.2 rounded" title="Programado na fila PCP desta máquina">
-                                  Fila PCP
                                 </span>
                               )}
                             </div>
@@ -1511,100 +1613,23 @@ export function DailyLaunches({
                                   setQuickOrderFilter("");
                                 }}
                                 className="text-[10px] font-bold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2 py-0.5 rounded transition flex items-center gap-1 cursor-pointer"
-                                title="Trocar ou selecionar qual OP está sendo produzida nesta máquina agora"
+                                title="Trocar qual OP está sendo produzida nesta máquina agora"
                               >
                                 <RotateCcw size={10} className="text-blue-600" />
                                 <span>Trocar OP</span>
                               </button>
-                              {queue.length > 1 && (
-                                <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200" title={`${queue.length} OPs na fila PCP`}>
-                                  +{queue.length - 1} na fila
+                              {queue.length > 0 && (
+                                <span className="text-[10px] font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200" title={`${queue.length} OP(s) na fila PCP`}>
+                                  {queue.length} na fila
                                 </span>
                               )}
                             </div>
                           </div>
 
-                          {/* POPOVER DE SELEÇÃO RÁPIDA DA OP EM PRODUÇÃO */}
-                          {changingOrderMachineId === machine.id && (
-                            <div className="p-3 bg-slate-50 border-2 border-blue-400 rounded-lg shadow-md space-y-2 animate-in fade-in-50 duration-150">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[11px] font-bold text-slate-900">
-                                  Trocar OP em produção na {machine.name}:
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setChangingOrderMachineId(null);
-                                    setQuickOrderFilter("");
-                                  }}
-                                  className="text-slate-400 hover:text-slate-700 p-0.5 cursor-pointer"
-                                >
-                                  <X size={14} />
-                                </button>
-                              </div>
+                          {/* POPOVER DE SELEÇÃO RÁPIDA */}
+                          {changingOrderMachineId === machine.id && renderOrderSelectorPopover()}
 
-                              {userMachineActiveOrders[machine.id] && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    clearUserActiveOrderForMachine(machine.id);
-                                    setChangingOrderMachineId(null);
-                                    setQuickOrderFilter("");
-                                    notify(`Seleção manual limpa na ${machine.name}. Agora segue os lançamentos automáticos!`);
-                                  }}
-                                  className="w-full text-center py-1 text-[11px] font-semibold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition cursor-pointer flex items-center justify-center gap-1"
-                                >
-                                  <RotateCcw size={11} />
-                                  <span>Restaurar Detecção dos Lançamentos</span>
-                                </button>
-                              )}
-
-                              <div className="relative">
-                                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
-                                <input
-                                  type="text"
-                                  value={quickOrderFilter}
-                                  onChange={(e) => setQuickOrderFilter(e.target.value)}
-                                  placeholder="Buscar OP, Cliente ou Item..."
-                                  className="w-full pl-8 pr-2.5 py-1 text-xs bg-white border border-slate-300 rounded focus:ring-1 focus:ring-blue-500 outline-none"
-                                  autoFocus
-                                />
-                              </div>
-
-                              <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 bg-white border border-slate-200 rounded">
-                                {candidateOrders.length === 0 ? (
-                                  <p className="p-3 text-center text-xs text-slate-400">Nenhuma OP encontrada</p>
-                                ) : (
-                                  candidateOrders.map(ord => {
-                                    const isCurrent = activeOrder?.id === ord.id;
-                                    return (
-                                      <button
-                                        key={ord.id}
-                                        type="button"
-                                        onClick={() => {
-                                          setUserActiveOrderForMachine(machine.id, ord.id);
-                                          setChangingOrderMachineId(null);
-                                          setQuickOrderFilter("");
-                                          notify(`OP #${ord.numeroOp || ord.numeroPedido || ord.id} definida como ativa na ${machine.name}!`);
-                                        }}
-                                        className={`w-full text-left p-2 hover:bg-blue-50/80 transition flex flex-col gap-0.5 cursor-pointer ${
-                                          isCurrent ? "bg-blue-50 border-l-4 border-blue-600 font-semibold" : ""
-                                        }`}
-                                      >
-                                        <div className="flex items-center justify-between text-xs">
-                                          <span className="font-bold text-blue-700">OP #{ord.numeroOp || ord.numeroPedido || ord.id}</span>
-                                          <span className="text-[10px] text-slate-500 truncate max-w-[150px]">{ord.cliente}</span>
-                                        </div>
-                                        <p className="text-[11px] text-slate-600 truncate">{ord.descricaoItem}</p>
-                                      </button>
-                                    );
-                                  })
-                                )}
-                              </div>
-                            </div>
-                          )}
-
-                          {/* CLIENTE E PRODUTO (Estilo Pedidos / OP) */}
+                          {/* CLIENTE E PRODUTO */}
                           <div>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <strong className="text-xs font-bold text-slate-900 truncate" title={activeOrder.cliente}>
@@ -1643,16 +1668,18 @@ export function DailyLaunches({
                             <span>
                               Hoje: <strong className="text-slate-700 font-semibold">{machineTodayKg.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} kg</strong>
                             </span>
-                            {lastRecord && (
+                            {lastActiveOrderRecord ? (
                               <span
                                 className="text-emerald-700 font-medium"
-                                title={`Último apontamento: ${lastRecord.qtdProduzido} kg por ${lastRecord.operador || "Operador"} em ${lastRecord.dataProducao}`}
+                                title={`Último apontamento desta OP: ${lastActiveOrderRecord.qtdProduzido} kg por ${lastActiveOrderRecord.operador || "Operador"} em ${lastActiveOrderRecord.dataProducao}`}
                               >
-                                Último: <strong>{lastRecord.qtdProduzido} kg</strong>
-                                {lastRecord.dataProducao && lastRecord.dataProducao !== selectedDate ? (
-                                  <span className="text-slate-400 font-normal ml-0.5">({lastRecord.dataProducao.slice(5).replace("-", "/")})</span>
+                                Último: <strong>{lastActiveOrderRecord.qtdProduzido} kg</strong>
+                                {lastActiveOrderRecord.dataProducao && lastActiveOrderRecord.dataProducao !== selectedDate ? (
+                                  <span className="text-slate-400 font-normal ml-0.5">({lastActiveOrderRecord.dataProducao.slice(5).replace("-", "/")})</span>
                                 ) : null}
                               </span>
+                            ) : (
+                              <span className="text-slate-400">Sem apontamento fechado desta OP</span>
                             )}
                           </div>
 
@@ -1702,96 +1729,154 @@ export function DailyLaunches({
                           )}
                         </div>
                       ) : (
-                        <div className="py-8 text-center flex-1 flex flex-col items-center justify-center space-y-1">
-                          <Package className="w-7 h-7 text-slate-300 stroke-[1.5] mb-1" />
-                          <p className="text-xs font-semibold text-slate-600">
-                            Nenhuma OP em linha no momento
-                          </p>
-                          <p className="text-[11px] text-slate-400">
-                            Aguardando agendamento PCP ou apontamento avulso
-                          </p>
+                        <div className="py-3.5 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold text-slate-500">
+                              Sem OP em produção agora
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setChangingOrderMachineId(changingOrderMachineId === machine.id ? null : machine.id);
+                                setQuickOrderFilter("");
+                              }}
+                              className="text-[10px] font-bold text-blue-700 hover:text-blue-900 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2 py-0.5 rounded transition flex items-center gap-1 cursor-pointer"
+                              title="Selecionar manualmente qual OP vai iniciar produção nesta máquina"
+                            >
+                              <Play size={10} className="text-blue-600" />
+                              <span>Selecionar OP</span>
+                            </button>
+                          </div>
+
+                          {changingOrderMachineId === machine.id && renderOrderSelectorPopover()}
+
+                          <div className="py-4 px-3 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 text-center flex flex-col items-center justify-center space-y-1">
+                            <Package className="w-6 h-6 text-slate-300 stroke-[1.5]" />
+                            <p className="text-xs font-semibold text-slate-600">
+                              Nenhuma OP em produção no momento
+                            </p>
+                            <p className="text-[11px] text-slate-400">
+                              Inicie um palete/lote ou selecione uma OP
+                            </p>
+                          </div>
+
+                          {queue.length > 0 && (
+                            <div className="px-2.5 py-2 rounded-lg bg-slate-50 border border-slate-200/80 flex items-center justify-between gap-2 text-[11px]">
+                              <div className="min-w-0">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase block">
+                                  Fila PCP ({queue.length}) · Próxima
+                                </span>
+                                <span className="text-slate-700 font-semibold truncate block" title={`${queue[0].cliente} · ${queue[0].descricaoItem}`}>
+                                  OP #{queue[0].numeroOp || queue[0].numeroPedido || queue[0].id} · {queue[0].cliente}
+                                </span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUserActiveOrderForMachine(machine.id, queue[0].id);
+                                  notify(`OP #${queue[0].numeroOp || queue[0].numeroPedido || queue[0].id} colocada em produção na ${machine.name}.`);
+                                }}
+                                className="px-2 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded text-[10px] font-bold shrink-0 cursor-pointer"
+                                title="Colocar próxima OP da fila em produção nesta máquina"
+                              >
+                                Iniciar
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-100/80">
+                            <span>
+                              Hoje: <strong className="text-slate-700 font-semibold">{machineTodayKg.toLocaleString("pt-BR", { maximumFractionDigits: 1 })} kg</strong>
+                            </span>
+                            {lastMachineHistoricalRecord && (
+                              <span
+                                className="text-slate-400 font-normal"
+                                title={`Último registro histórico nesta máquina: ${lastMachineHistoricalRecord.qtdProduzido} kg em ${lastMachineHistoricalRecord.dataProducao}`}
+                              >
+                                Último reg.: {lastMachineHistoricalRecord.qtdProduzido} kg ({lastMachineHistoricalRecord.dataProducao?.slice(5).replace("-", "/")})
+                              </span>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
 
                     {/* BOTÕES DE AÇÃO DO CARD */}
                     <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleOpenLaunchModal(machine, activeOrder)}
-                        className="flex-1 h-8.5 px-3 bg-[#1d68f2] hover:bg-[#1557d0] text-white rounded-md text-xs font-semibold transition flex items-center justify-center gap-1.5 shadow-2xs cursor-pointer active:scale-95"
-                      >
-                        <Plus size={14} strokeWidth={2.5} />
-                        <span>Apontar Produção</span>
-                      </button>
+                      {(() => {
+                        const loteSectorName = isExtrusao
+                          ? "Extrusão"
+                          : isLaminacao
+                          ? "Laminação"
+                          : isImpressao
+                          ? "Impressão"
+                          : "";
+                        const shortIdleLabel = isExtrusao
+                          ? "Lote Ext"
+                          : isLaminacao
+                          ? "Lote Lam"
+                          : isImpressao
+                          ? "Lote Imp"
+                          : "Palete";
+                        const actionTitle = isLoteSetor
+                          ? `Pesar bobinas de ${loteSectorName}, emitir etiquetas 100x30 mm e controlar lote`
+                          : isCorteSolda
+                          ? "Montar palete de Corte e Solda (volumes e unidades) com romaneio impresso"
+                          : "Montar palete de produto acabado com romaneio impresso";
 
-                      {isRebobinadeira || isExtrusao ? (
-                        <div className="flex items-center gap-1.5">
+                        return (
                           <button
                             type="button"
                             onClick={() => handleOpenPaleteModal(openPalete || null, machine, openPalete ? null : activeOrder)}
-                            className={`h-8.5 px-2.5 bg-white rounded-md text-xs font-semibold transition flex items-center justify-center gap-1 cursor-pointer shadow-2xs active:scale-95 ${
-                              isExtrusao
+                            className={`flex-1 h-8.5 px-3 bg-white rounded-md text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-95 ${
+                              isLoteSetor
                                 ? "hover:bg-amber-50 text-amber-800 border border-amber-300"
                                 : "hover:bg-blue-50 text-blue-700 border border-blue-200"
                             }`}
-                            title={isExtrusao ? "Pesar bobinas da extrusão, emitir etiquetas 100x30 mm e gerar saldo WIP no estoque" : "Montar palete de produto acabado com romaneio impresso"}
+                            title={actionTitle}
                           >
                             {isExtrusao ? (
                               <Flame size={13} className="text-amber-600" />
+                            ) : isLoteSetor ? (
+                              <Layers size={13} className="text-amber-600" />
                             ) : (
                               <Layers size={13} className="text-blue-600" />
                             )}
                             <span className="hidden sm:inline">
                               {openPalete
-                                ? isExtrusao
+                                ? isLoteSetor
                                   ? "Continuar Lote"
                                   : "Continuar Palete"
-                                : isExtrusao
-                                ? "Pesar Lote Extrusão"
+                                : isLoteSetor
+                                ? `Pesar Lote ${loteSectorName}`
                                 : "Montar Palete"}
                             </span>
-                            <span className="sm:hidden">{isExtrusao ? "Lote Ext" : "Palete"}</span>
+                            <span className="sm:hidden">
+                              {openPalete ? "Continuar" : shortIdleLabel}
+                            </span>
                           </button>
+                        );
+                      })()}
 
-                          {lastClosedPalete && (
-                            <button
-                              type="button"
-                              onClick={() => printOfficialRomaneio(lastClosedPalete)}
-                              className="h-8.5 px-2 bg-white hover:bg-slate-50 text-slate-600 border border-slate-200 rounded-md text-xs font-medium transition flex items-center justify-center cursor-pointer shadow-2xs active:scale-95"
-                              title={`Reimprimir romaneio do lote/palete ${lastClosedPalete.numeroPalete}`}
-                            >
-                              <Printer size={13} />
-                            </button>
-                          )}
+                      {lastClosedPalete && (
+                        <button
+                          type="button"
+                          onClick={() => printOfficialRomaneio(lastClosedPalete)}
+                          className="h-8.5 px-2.5 bg-white hover:bg-slate-50 text-slate-600 border border-slate-200 rounded-md text-xs font-medium transition flex items-center justify-center cursor-pointer shadow-2xs active:scale-95"
+                          title={`Reimprimir romaneio do lote/palete ${lastClosedPalete.numeroPalete}`}
+                        >
+                          <Printer size={13} />
+                        </button>
+                      )}
 
-                          {activeOrder && (
-                            <button
-                              type="button"
-                              onClick={() => onOpen(activeOrder, machine.setor.toUpperCase() as Sector)}
-                              className="h-8.5 px-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-md text-xs font-semibold transition flex items-center justify-center cursor-pointer shadow-2xs active:scale-95"
-                              title={`Ver ficha técnica da OP (${machine.setor})`}
-                            >
-                              <span>Ficha OP</span>
-                            </button>
-                          )}
-                        </div>
-                      ) : activeOrder ? (
+                      {activeOrder && (
                         <button
                           type="button"
                           onClick={() => onOpen(activeOrder, machine.setor.toUpperCase() as Sector)}
-                          className="h-8.5 px-3 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-md text-xs font-semibold transition flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-95"
+                          className="h-8.5 px-2.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-md text-xs font-semibold transition flex items-center justify-center cursor-pointer shadow-2xs active:scale-95"
                           title={`Ver ficha técnica da OP (${machine.setor})`}
                         >
                           <span>Ficha OP</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenLaunchModal(machine, null)}
-                          className="h-8.5 px-3 bg-white hover:bg-slate-50 text-slate-600 border border-slate-300 rounded-md text-xs font-medium transition flex items-center justify-center gap-1.5 cursor-pointer shadow-2xs active:scale-95"
-                        >
-                          <span>Outra OP</span>
                         </button>
                       )}
                     </div>
@@ -1950,6 +2035,7 @@ export function DailyLaunches({
             <PaletesListView
               paletes={allPaletes}
               machines={machines}
+              orders={orders}
               onOpenPaleteModal={(palete, mach) => handleOpenPaleteModal(palete, mach || null)}
               onDeletePalete={onDeletePalete}
               selectedSector={activeSector}
@@ -2426,7 +2512,7 @@ export function DailyLaunches({
                 <div className="flex items-center justify-between border-b-2 border-slate-800 pb-2.5">
                   <div>
                     <span className="text-[10px] font-black tracking-widest text-slate-900 uppercase block">
-                      FORPACK EMBALAGENS
+                      {getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia}
                     </span>
                     <h4 className="text-xs font-black text-blue-900 mt-0.5">
                       CONTROLE DE BOBINA (WIP)
@@ -2468,7 +2554,7 @@ export function DailyLaunches({
                       Cliente
                     </span>
                     <strong className="text-xs text-slate-800 truncate block mt-0.5">
-                      {etiquetaModal.op?.cliente || "Cliente Forpack"}
+                      {etiquetaModal.op?.cliente || `Cliente ${getActiveTenantBranding().nomeFantasia}`}
                     </strong>
                   </div>
                   <div className="col-span-2 pt-1">
@@ -2557,6 +2643,11 @@ export function DailyLaunches({
           onSavePalete={async (palete, silent?: boolean) => {
             if (onSavePalete) {
               await onSavePalete(palete);
+            }
+            if (palete.status === "ABERTO") {
+              machines
+                .filter(m => isMachineMatch(palete.maquinaId || palete.maquinaNome, m))
+                .forEach(m => clearUserActiveOrderForMachine(m.id));
             }
             if (!silent) {
               notify(`Palete ${palete.numeroPalete} salvo com sucesso!`);

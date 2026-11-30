@@ -1,4 +1,7 @@
 import { Sector, SECTORS, UserAccessProfile, UserRole } from "../types/forpack";
+import { MultiTenantContext } from "../types/saas";
+import { isSandboxMode } from "./demoSandbox";
+import { getActiveTenantBranding } from "./tenantService";
 
 export const ACCESS_STORAGE_KEY = "config:acessos_usuarios";
 
@@ -25,6 +28,7 @@ export const ADMIN_NAV_ITEMS = [
   "Relatórios",
   "Custos & Insumos",
   "Cadastros",
+  "SaaS & White-Label",
 ];
 
 export const PCP_NAV_ITEMS = [
@@ -46,14 +50,24 @@ export const SETOR_NAV_ITEMS = [
   "Relatório diário",
 ];
 
-export const SUGGESTED_SECTOR_ACCOUNTS: Omit<UserAccessProfile, "updatedAt">[] = [
-  { email: "pcp@forpack.local", name: "Planejamento PCP", role: "PCP", ativo: true },
-  { email: "extrusao@forpack.local", name: "Setor Extrusão", role: "SETOR", setor: "EXTRUSÃO", ativo: true },
-  { email: "laminacao@forpack.local", name: "Setor Laminação", role: "SETOR", setor: "LAMINAÇÃO", ativo: true },
-  { email: "impressao@forpack.local", name: "Setor Impressão", role: "SETOR", setor: "IMPRESSÃO", ativo: true },
-  { email: "rebobinadeira@forpack.local", name: "Setor Rebobinadeira", role: "SETOR", setor: "REBOBINADEIRA", ativo: true },
-  { email: "corte@forpack.local", name: "Setor Corte", role: "SETOR", setor: "CORTE", ativo: true },
-];
+export function getSuggestedSectorAccounts(
+  slug?: string
+): Omit<UserAccessProfile, "updatedAt">[] {
+  const cleanSlug = (slug || getActiveTenantBranding().slug || "fabrica")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "");
+  return [
+    { email: `pcp@${cleanSlug}.local`, name: "Planejamento PCP", role: "PCP", ativo: true },
+    { email: `extrusao@${cleanSlug}.local`, name: "Setor Extrusão", role: "SETOR", setor: "EXTRUSÃO", ativo: true },
+    { email: `laminacao@${cleanSlug}.local`, name: "Setor Laminação", role: "SETOR", setor: "LAMINAÇÃO", ativo: true },
+    { email: `impressao@${cleanSlug}.local`, name: "Setor Impressão", role: "SETOR", setor: "IMPRESSÃO", ativo: true },
+    { email: `rebobinadeira@${cleanSlug}.local`, name: "Setor Rebobinadeira", role: "SETOR", setor: "REBOBINADEIRA", ativo: true },
+    { email: `corte@${cleanSlug}.local`, name: "Setor Corte", role: "SETOR", setor: "CORTE", ativo: true },
+  ];
+}
+
+export const SUGGESTED_SECTOR_ACCOUNTS = getSuggestedSectorAccounts("forpack");
 
 export interface ResolvedPermissions {
   email: string;
@@ -192,11 +206,47 @@ function buildPermissions(
 export function resolveUserPermissions(
   rawEmail: string | undefined,
   profiles: UserAccessProfile[],
-  rowsLoaded: boolean
+  rowsLoaded: boolean,
+  tenantCtx?: MultiTenantContext
 ): ResolvedPermissions {
   const email = normalizeEmail(rawEmail);
 
-  // Admins padrão sempre preservam acesso total
+  // Sessão Sandbox Demo sempre preserva acesso total isolado em memória
+  if (isSandboxMode() && email === "demo@saas-embalagens.com") {
+    return buildPermissions(email, "ADMIN", undefined);
+  }
+
+  // Modo Multi-Tenant no Supabase ativo: valida assinatura e vínculo real em tenant_members
+  if (tenantCtx?.multiTenantDbActive) {
+    if (tenantCtx.subscriptionBlocked) {
+      return buildPermissions(email, "SETOR", undefined, { blocked: true });
+    }
+
+    const membership = tenantCtx.activeMembership;
+    if (!membership) {
+      return buildPermissions(email, "SETOR", undefined, {
+        blocked: true,
+        unregistered: true,
+      });
+    }
+
+    if (isDefaultAdminEmail(email) || membership.role === "ADMIN") {
+      return buildPermissions(email, "ADMIN", undefined);
+    }
+
+    const matchedInTenant = profiles.find(p => normalizeEmail(p.email) === email);
+    if (matchedInTenant && matchedInTenant.ativo === false) {
+      return buildPermissions(email, matchedInTenant.role, matchedInTenant.setor, { blocked: true });
+    }
+
+    return buildPermissions(
+      email,
+      matchedInTenant?.role || membership.role,
+      matchedInTenant?.setor || membership.setorPermitido
+    );
+  }
+
+  // Modo legado (antes da execução do SQL Multi-Tenant)
   if (isDefaultAdminEmail(email)) {
     return buildPermissions(email, "ADMIN", undefined);
   }

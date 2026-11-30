@@ -10,10 +10,11 @@ import {
 } from "../types/forpack";
 import {
   ROLE_LABELS,
-  SUGGESTED_SECTOR_ACCOUNTS,
+  getSuggestedSectorAccounts,
   isDefaultAdminEmail,
   normalizeEmail,
 } from "../services/accessControl";
+import { getActiveTenantBranding } from "../services/tenantService";
 import {
   Users,
   Building2,
@@ -189,10 +190,12 @@ export function RegistryPanel({
       });
   }, [accessProfiles, query]);
 
+  const suggestedSectorAccounts = useMemo(() => getSuggestedSectorAccounts(), []);
+
   const missingSuggestedCount = useMemo(() => {
     const existing = new Set(accessProfiles.map(p => normalizeEmail(p.email)));
-    return SUGGESTED_SECTOR_ACCOUNTS.filter(s => !existing.has(normalizeEmail(s.email))).length;
-  }, [accessProfiles]);
+    return suggestedSectorAccounts.filter(s => !existing.has(normalizeEmail(s.email))).length;
+  }, [accessProfiles, suggestedSectorAccounts]);
 
   const selectKind = (next: RegistryTab) => {
     onKind(next);
@@ -340,7 +343,7 @@ export function RegistryPanel({
     if (!onSaveAccessProfiles || saving) return;
     const emailClean = normalizeEmail(newAccEmail);
     if (!emailClean || !emailClean.includes("@")) {
-      setLocalError("Informe um e-mail válido (ex.: extrusao@forpack.local).");
+      setLocalError(`Informe um e-mail válido (ex.: extrusao@${getActiveTenantBranding().slug || "fabrica"}.local).`);
       return;
     }
     if (accessProfiles.some(p => normalizeEmail(p.email) === emailClean)) {
@@ -367,7 +370,7 @@ export function RegistryPanel({
     if (!onSaveAccessProfiles || saving) return;
     const existing = new Set(accessProfiles.map(p => normalizeEmail(p.email)));
     const now = new Date().toISOString();
-    const additions: UserAccessProfile[] = SUGGESTED_SECTOR_ACCOUNTS.filter(
+    const additions: UserAccessProfile[] = suggestedSectorAccounts.filter(
       s => !existing.has(normalizeEmail(s.email))
     ).map(s => ({ ...s, updatedAt: now }));
 
@@ -577,7 +580,7 @@ export function RegistryPanel({
                       setNewAccEmail(e.target.value);
                       if (localError) setLocalError("");
                     }}
-                    placeholder="Ex: extrusao@forpack.local"
+                    placeholder={`Ex: extrusao@${getActiveTenantBranding().slug || "fabrica"}.local`}
                     disabled={saving}
                     className="h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-[13.5px] text-slate-900 outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 transition"
                   />

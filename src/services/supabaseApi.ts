@@ -18,6 +18,14 @@ import {
   PaleteRomaneio,
   UserAccessProfile,
 } from "../types/forpack";
+import { SaasTenantRecord, TenantBranding } from "../types/saas";
+import { getSandboxDatabase } from "./demoSandbox";
+import {
+  getActiveTenantBranding,
+  getActiveTenantDbId,
+  SAAS_TENANTS_STORAGE_KEY,
+  TENANT_BRANDING_STORAGE_KEY,
+} from "./tenantService";
 
 // ============================================================================
 // CONEXÃO
@@ -248,6 +256,16 @@ const STORAGE = "app_storage";
 const STORAGE_COLS = "key,value,updated_at";
 const keyEq = (key: string) => `key=eq.${encodeURIComponent(key)}`;
 
+function tenantFilter(): string {
+  const tid = getActiveTenantDbId();
+  return tid ? `&tenant_id=eq.${encodeURIComponent(tid)}` : "";
+}
+
+function withTenantPayload<T extends Record<string, unknown>>(obj: T): T & { tenant_id?: string } {
+  const tid = getActiveTenantDbId();
+  return tid ? { ...obj, tenant_id: tid } : obj;
+}
+
 interface RawRow {
   key: string;
   value: string;
@@ -255,7 +273,12 @@ interface RawRow {
 }
 
 async function readStorageRow(key: string): Promise<RawRow | null> {
-  const res = await rest(`${STORAGE}?${keyEq(key)}&select=${STORAGE_COLS}`);
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const found = sb.storage.get(key);
+    return found ? { key: found.key, value: found.value, updated_at: found.updated_at } : null;
+  }
+  const res = await rest(`${STORAGE}?${keyEq(key)}${tenantFilter()}&select=${STORAGE_COLS}`);
   if (!res.ok) throw await failure(res, "Não foi possível ler o registro.");
   const found = await rows<RawRow>(res);
   return found[0] ?? null;
@@ -286,10 +309,16 @@ async function writeStorage(
   failMessage: string
 ): Promise<WriteResult> {
   const now = new Date().toISOString();
+  const sb = getSandboxDatabase();
+  if (sb) {
+    sb.storage.set(key, { key, value: JSON.stringify(payload), updated_at: now });
+    return { updatedAt: now, conflict: false };
+  }
+
   const body = { value: JSON.stringify(payload), updated_at: now };
 
   async function patch(extraFilter = ""): Promise<RawRow[]> {
-    const res = await rest(`${STORAGE}?${keyEq(key)}${extraFilter}&select=${STORAGE_COLS}`, {
+    const res = await rest(`${STORAGE}?${keyEq(key)}${tenantFilter()}${extraFilter}&select=${STORAGE_COLS}`, {
       method: "PATCH",
       body,
       prefer: "return=representation",
@@ -319,9 +348,11 @@ async function writeStorage(
   }
 
   // A chave ainda não existe: cria.
-  const res = await rest(`${STORAGE}?on_conflict=key&select=${STORAGE_COLS}`, {
+  const activeTid = getActiveTenantDbId();
+  const onConflictCols = activeTid ? "tenant_id,key" : "key";
+  const res = await rest(`${STORAGE}?on_conflict=${onConflictCols}&select=${STORAGE_COLS}`, {
     method: "POST",
-    body: { key, ...body },
+    body: withTenantPayload({ key, ...body }),
     prefer: "resolution=merge-duplicates,return=representation",
   });
   if (!res.ok) throw await failure(res, failMessage);
@@ -330,16 +361,26 @@ async function writeStorage(
 }
 
 async function insertStorage(key: string, payload: unknown, failMessage: string): Promise<void> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    sb.storage.set(key, { key, value: JSON.stringify(payload), updated_at: new Date().toISOString() });
+    return;
+  }
   const res = await rest(`${STORAGE}?select=${STORAGE_COLS}`, {
     method: "POST",
-    body: { key, value: JSON.stringify(payload), updated_at: new Date().toISOString() },
+    body: withTenantPayload({ key, value: JSON.stringify(payload), updated_at: new Date().toISOString() }),
     prefer: "return=representation",
   });
   if (!res.ok) throw await failure(res, failMessage);
 }
 
 async function deleteStorage(key: string, failMessage: string): Promise<void> {
-  const res = await rest(`${STORAGE}?${keyEq(key)}`, { method: "DELETE" });
+  const sb = getSandboxDatabase();
+  if (sb) {
+    sb.storage.delete(key);
+    return;
+  }
+  const res = await rest(`${STORAGE}?${keyEq(key)}${tenantFilter()}`, { method: "DELETE" });
   if (!res.ok) throw await failure(res, failMessage);
 }
 
@@ -362,7 +403,20 @@ export interface LoadRowsOptions {
  * Sem opções, o comportamento é idêntico ao anterior (carrega tudo).
  */
 export async function loadRows(options: LoadRowsOptions = {}): Promise<StorageRow[]> {
-  let filters = "";
+  const sb = getSandboxDatabase();
+  if (sb) {
+    return Array.from(sb.storage.values())
+      .filter((r) => {
+        if (options.prefix && !r.key.startsWith(options.prefix)) return false;
+        if (options.excludeRecordsBefore && r.key.startsWith("record:")) {
+          return r.key >= `record:${options.excludeRecordsBefore}`;
+        }
+        return true;
+      })
+      .sort((a, b) => a.key.localeCompare(b.key));
+  }
+
+  let filters = tenantFilter();
   if (options.prefix) {
     filters += `&key=like.${encodeURIComponent(options.prefix)}*`;
   }
@@ -408,9 +462,19 @@ export async function createOrder(input: Omit<Order, "id">): Promise<Order> {
     prioridade: 0,
   };
 
+  const sb = getSandboxDatabase();
+  if (sb) {
+    sb.storage.set(`pedido:${id}`, {
+      key: `pedido:${id}`,
+      value: JSON.stringify(order),
+      updated_at: new Date().toISOString(),
+    });
+    return order;
+  }
+
   const res = await rest(`${STORAGE}?select=${STORAGE_COLS}`, {
     method: "POST",
-    body: { key: `pedido:${id}`, value: JSON.stringify(order), updated_at: new Date().toISOString() },
+    body: withTenantPayload({ key: `pedido:${id}`, value: JSON.stringify(order), updated_at: new Date().toISOString() }),
     prefer: "return=representation",
   });
   if (!res.ok) {
@@ -526,12 +590,14 @@ export async function saveMachine(
 }
 
 async function syncMachineRelationalTable(id: string | null, name: string, setor: string): Promise<void> {
-  if (!id) return;
+  if (!id || getSandboxDatabase()) return;
   try {
-    await rest("maquinas", {
+    const activeTid = getActiveTenantDbId();
+    const path = activeTid ? "maquinas?on_conflict=tenant_id,id" : "maquinas";
+    await rest(path, {
       method: "POST",
       prefer: "resolution=merge-duplicates",
-      body: { id, nome: name, setor, ativa: true, updated_at: new Date().toISOString() },
+      body: withTenantPayload({ id, nome: name, setor, ativa: true, updated_at: new Date().toISOString() }),
     });
   } catch {
     // Falha silenciosa: app_storage é a fonte de verdade operacional
@@ -547,8 +613,10 @@ async function syncMachineRelationalTable(id: string | null, name: string, setor
  * de exemplo (com estoques inventados). Agora devolve lista vazia e avisa o erro.
  */
 export async function loadInsumos(): Promise<Insumo[]> {
+  const sb = getSandboxDatabase();
+  if (sb) return [...sb.insumos];
   try {
-    const res = await rest("insumos?select=*&order=categoria.asc,nome.asc");
+    const res = await rest(`insumos?select=*${tenantFilter()}&order=categoria.asc,nome.asc`);
     if (!res.ok) throw await failure(res, "Não foi possível carregar os insumos.");
     return await rows<Insumo>(res);
   } catch (err) {
@@ -558,14 +626,43 @@ export async function loadInsumos(): Promise<Insumo[]> {
 }
 
 export async function saveInsumo(insumo: Partial<Insumo>): Promise<Insumo> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const now = new Date().toISOString();
+    if (insumo.id) {
+      const idx = sb.insumos.findIndex((i) => i.id === insumo.id);
+      if (idx >= 0) {
+        sb.insumos[idx] = { ...sb.insumos[idx], ...insumo, updated_at: now } as Insumo;
+        return sb.insumos[idx];
+      }
+    }
+    const created: Insumo = {
+      id: `ins-${Date.now().toString(36)}`,
+      codigo: insumo.codigo || "INS-00",
+      nome: insumo.nome || "Novo Insumo",
+      categoria: insumo.categoria || "RESINA",
+      unidade_medida: insumo.unidade_medida || "KG",
+      estoque_atual: Number(insumo.estoque_atual) || 0,
+      estoque_minimo: Number(insumo.estoque_minimo) || 0,
+      custo_unitario_medio: Number(insumo.custo_unitario_medio) || 0,
+      ativo: insumo.ativo !== false,
+      created_at: now,
+      updated_at: now,
+    };
+    sb.insumos.push(created);
+    return created;
+  }
+
   const isNew = !insumo.id;
   const path = isNew
     ? "insumos?select=*"
-    : `insumos?id=eq.${encodeURIComponent(insumo.id!)}&select=*`;
+    : `insumos?id=eq.${encodeURIComponent(insumo.id!)}${tenantFilter()}&select=*`;
 
   const res = await rest(path, {
     method: isNew ? "POST" : "PATCH",
-    body: { ...insumo, updated_at: new Date().toISOString() },
+    body: isNew
+      ? withTenantPayload({ ...insumo, updated_at: new Date().toISOString() })
+      : { ...insumo, updated_at: new Date().toISOString() },
     prefer: "return=representation",
   });
   if (!res.ok) throw await failure(res, "Não foi possível salvar o insumo no banco de dados.");
@@ -576,7 +673,12 @@ export async function saveInsumo(insumo: Partial<Insumo>): Promise<Insumo> {
 }
 
 export async function deleteInsumo(id: string): Promise<void> {
-  const res = await rest(`insumos?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
+  const sb = getSandboxDatabase();
+  if (sb) {
+    sb.insumos = sb.insumos.filter((i) => i.id !== id);
+    return;
+  }
+  const res = await rest(`insumos?id=eq.${encodeURIComponent(id)}${tenantFilter()}`, { method: "DELETE" });
   if (!res.ok) throw await failure(res, "Não foi possível excluir o insumo.");
 }
 
@@ -596,8 +698,13 @@ export const DEFAULT_CUSTOS_SETORES: CustoSetorConfig[] = [
 ];
 
 export async function loadCustosSetor(): Promise<CustoSetorConfig[]> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    dataSourceFlags.custosSetorPadrao = false;
+    return [...sb.custosSetor];
+  }
   try {
-    const res = await rest("custos_setor_config?select=*&order=setor.asc");
+    const res = await rest(`custos_setor_config?select=*${tenantFilter()}&order=setor.asc`);
     if (!res.ok) throw await failure(res, "Não foi possível carregar os custos por setor.");
     const data = await rows<CustoSetorConfig>(res);
     if (data.length === 0) {
@@ -614,15 +721,33 @@ export async function loadCustosSetor(): Promise<CustoSetorConfig[]> {
 }
 
 export async function saveCustoSetor(item: CustoSetorConfig): Promise<void> {
-  const res = await rest("custos_setor_config?select=*", {
-    method: "POST",
-    body: {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const idx = sb.custosSetor.findIndex((c) => c.setor === item.setor);
+    const updated: CustoSetorConfig = {
       setor: item.setor,
       custo_hora_maquina: Number(item.custo_hora_maquina) || 0,
       custo_hora_homem: Number(item.custo_hora_homem) || 0,
       perda_padrao_tolerada_pct: Number(item.perda_padrao_tolerada_pct) || 0,
       updated_at: new Date().toISOString(),
-    },
+    };
+    if (idx >= 0) sb.custosSetor[idx] = updated;
+    else sb.custosSetor.push(updated);
+    return;
+  }
+  const activeTid = getActiveTenantDbId();
+  const path = activeTid
+    ? "custos_setor_config?on_conflict=tenant_id,setor&select=*"
+    : "custos_setor_config?select=*";
+  const res = await rest(path, {
+    method: "POST",
+    body: withTenantPayload({
+      setor: item.setor,
+      custo_hora_maquina: Number(item.custo_hora_maquina) || 0,
+      custo_hora_homem: Number(item.custo_hora_homem) || 0,
+      perda_padrao_tolerada_pct: Number(item.perda_padrao_tolerada_pct) || 0,
+      updated_at: new Date().toISOString(),
+    }),
     prefer: "resolution=merge-duplicates,return=representation",
   });
   if (!res.ok) throw await failure(res, "Não foi possível atualizar o custo do setor.");
@@ -740,25 +865,27 @@ export async function ensureOpInPedidosOp(
   }
 ): Promise<boolean> {
   if (!opId || opId === "OP-EXT") return false;
+  if (getSandboxDatabase()) return true;
   try {
-    const checkRes = await rest(`pedidos_op?id=eq.${encodeURIComponent(opId)}&select=id`);
+    const checkRes = await rest(`pedidos_op?id=eq.${encodeURIComponent(opId)}${tenantFilter()}&select=id`);
     if (checkRes.ok) {
       const existing = await rows<{ id: string }>(checkRes);
       if (existing.length > 0) return true;
     }
 
+    const tenantBrand = getActiveTenantBranding().nomeFantasia || "Fábrica";
     const insertRes = await rest("pedidos_op?select=id", {
       method: "POST",
       prefer: "resolution=merge-duplicates,return=representation",
-      body: {
+      body: withTenantPayload({
         id: opId,
         numero_op: opId.replace(/^PED-/i, ""),
-        cliente: orderContext?.cliente || "Cliente Forpack",
+        cliente: orderContext?.cliente || `Cliente ${tenantBrand}`,
         descricao_item: orderContext?.descricaoItem || "Bobina Semi-Acabada",
         material: orderContext?.material || "PEBD",
         quantidade_planejada_kg: Number(orderContext?.quantidade) || 0,
         status_producao: "EM PRODUÇÃO",
-      },
+      }),
     });
     return insertRes.ok;
   } catch (err) {
@@ -784,35 +911,37 @@ export interface OpAtiva {
 export async function loadActiveOps(limit = 300): Promise<OpAtiva[]> {
   const map = new Map<string, OpAtiva>();
 
-  try {
-    const res = await rest(
-      `pedidos_op?select=id,cliente,descricao_item,quantidade_planejada_kg,material,status_producao&order=id.desc&limit=${limit}`
-    );
-    if (!res.ok) throw await failure(res, "Não foi possível carregar as OPs (pedidos_op).");
+  if (!getSandboxDatabase()) {
+    try {
+      const res = await rest(
+        `pedidos_op?select=id,cliente,descricao_item,quantidade_planejada_kg,material,status_producao${tenantFilter()}&order=id.desc&limit=${limit}`
+      );
+      if (!res.ok) throw await failure(res, "Não foi possível carregar as OPs (pedidos_op).");
 
-    const list = await rows<{
-      id?: string;
-      cliente?: string;
-      descricao_item?: string;
-      quantidade_planejada_kg?: number | string;
-      material?: string;
-      status_producao?: string;
-    }>(res);
+      const list = await rows<{
+        id?: string;
+        cliente?: string;
+        descricao_item?: string;
+        quantidade_planejada_kg?: number | string;
+        material?: string;
+        status_producao?: string;
+      }>(res);
 
-    list.forEach((op) => {
-      if (op && op.id) {
-        map.set(op.id, {
-          id: op.id,
-          cliente: op.cliente || "",
-          descricao_item: op.descricao_item || "",
-          quantidade_planejada_kg: Number(op.quantidade_planejada_kg) || 0,
-          material: op.material || "",
-          status_producao: op.status_producao || "EM PRODUÇÃO",
-        });
-      }
-    });
-  } catch (e) {
-    reportApiError("loadActiveOps/pedidos_op", e);
+      list.forEach((op) => {
+        if (op && op.id) {
+          map.set(op.id, {
+            id: op.id,
+            cliente: op.cliente || "",
+            descricao_item: op.descricao_item || "",
+            quantidade_planejada_kg: Number(op.quantidade_planejada_kg) || 0,
+            material: op.material || "",
+            status_producao: op.status_producao || "EM PRODUÇÃO",
+          });
+        }
+      });
+    } catch (e) {
+      reportApiError("loadActiveOps/pedidos_op", e);
+    }
   }
 
   // OPs persistidas em app_storage
@@ -852,8 +981,17 @@ export async function loadBobinasWIP(filters?: {
   status?: string;
   setor?: string;
 }): Promise<BobinaSemiAcabada[]> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    return sb.wipBobinas.filter((b) => {
+      if (filters?.op_id && b.op_id !== filters.op_id) return false;
+      if (filters?.status && filters.status !== "TODOS" && b.status !== filters.status) return false;
+      if (filters?.setor && filters.setor !== "TODOS" && b.setor_origem !== filters.setor) return false;
+      return true;
+    });
+  }
   try {
-    let path = "estoque_semiacabados?select=*&order=created_at.desc,id.asc";
+    let path = `estoque_semiacabados?select=*${tenantFilter()}&order=created_at.desc,id.asc`;
     if (filters?.op_id) path += `&op_id=eq.${encodeURIComponent(filters.op_id)}`;
     if (filters?.status && filters.status !== "TODOS") path += `&status=eq.${encodeURIComponent(filters.status)}`;
     if (filters?.setor && filters.setor !== "TODOS") path += `&setor_origem=eq.${encodeURIComponent(filters.setor)}`;
@@ -876,13 +1014,43 @@ export async function saveBobinaWIP(
     quantidade?: string | number;
   }
 ): Promise<BobinaSemiAcabada> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const now = new Date().toISOString();
+    const matchIdx = sb.wipBobinas.findIndex(
+      (b) =>
+        (bobina.id && b.id === bobina.id) ||
+        (bobina.numero_bobina && b.numero_bobina.trim().toUpperCase() === bobina.numero_bobina.trim().toUpperCase())
+    );
+    if (matchIdx >= 0) {
+      sb.wipBobinas[matchIdx] = { ...sb.wipBobinas[matchIdx], ...bobina, updated_at: now } as BobinaSemiAcabada;
+      return sb.wipBobinas[matchIdx];
+    }
+    const created: BobinaSemiAcabada = {
+      id: `wip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      op_id: bobina.op_id || "",
+      numero_bobina: bobina.numero_bobina || `BOB-${Date.now().toString().slice(-4)}`,
+      setor_origem: bobina.setor_origem || "EXTRUSÃO",
+      setor_destino: bobina.setor_destino || "IMPRESSÃO",
+      peso_liquido_kg: Number(bobina.peso_liquido_kg) || 0,
+      largura_mm: bobina.largura_mm ?? null,
+      espessura_micras: bobina.espessura_micras ?? null,
+      status: bobina.status || "DISPONIVEL",
+      data_fabricacao: bobina.data_fabricacao || now.slice(0, 10),
+      operador: bobina.operador || null,
+      created_at: now,
+      updated_at: now,
+    };
+    sb.wipBobinas.unshift(created);
+    return created;
+  }
   let existingId = bobina.id;
 
   // Sem ID mas com numero_bobina: verifica se já existe, para nunca duplicar
   if (!existingId && bobina.numero_bobina) {
     try {
       const checkRes = await rest(
-        `estoque_semiacabados?numero_bobina=eq.${encodeURIComponent(bobina.numero_bobina.trim())}&select=id,status&limit=1`
+        `estoque_semiacabados?numero_bobina=eq.${encodeURIComponent(bobina.numero_bobina.trim())}${tenantFilter()}&select=id,status&limit=1`
       );
       if (checkRes.ok) {
         const found = await rows<{ id: string }>(checkRes);
@@ -896,12 +1064,13 @@ export async function saveBobinaWIP(
   const isNew = !existingId;
   const path = isNew
     ? "estoque_semiacabados?select=*"
-    : `estoque_semiacabados?id=eq.${encodeURIComponent(existingId!)}&select=*`;
+    : `estoque_semiacabados?id=eq.${encodeURIComponent(existingId!)}${tenantFilter()}&select=*`;
   const method = isNew ? "POST" : "PATCH";
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const body: any = { ...bobina, updated_at: new Date().toISOString() };
-  delete body.id; // evita conflito de chave primária no payload
+  const rawBody: any = { ...bobina, updated_at: new Date().toISOString() };
+  delete rawBody.id; // evita conflito de chave primária no payload
+  const body = isNew ? withTenantPayload(rawBody) : rawBody;
 
   // Bobina nova ligada a uma OP: garante que a OP exista em pedidos_op
   if (isNew && body.op_id) {
@@ -1027,10 +1196,23 @@ export async function updateStatusBobinaWIP(
   status: StatusBobina,
   setor_destino?: string | null
 ): Promise<void> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const idx = sb.wipBobinas.findIndex((b) => b.id === id);
+    if (idx >= 0) {
+      sb.wipBobinas[idx] = {
+        ...sb.wipBobinas[idx],
+        status,
+        ...(setor_destino !== undefined ? { setor_destino } : {}),
+        updated_at: new Date().toISOString(),
+      };
+    }
+    return;
+  }
   const body: Record<string, unknown> = { status, updated_at: new Date().toISOString() };
   if (setor_destino !== undefined) body.setor_destino = setor_destino;
 
-  const res = await rest(`estoque_semiacabados?id=eq.${encodeURIComponent(id)}`, {
+  const res = await rest(`estoque_semiacabados?id=eq.${encodeURIComponent(id)}${tenantFilter()}`, {
     method: "PATCH",
     body,
   });
@@ -1049,17 +1231,71 @@ export interface ConsumoBobinaWipParams {
 
 /**
  * Registra o consumo de uma bobina semiacabada (WIP) no apontamento de produção.
- * Deduz o peso consumido. Se baixaTotal for true ou o saldo zerar, marca como CONSUMIDA;
- * senão mantém DISPONIVEL com o saldo residual. Gera a movimentação de estoque.
- * (Atenção: lê o saldo e depois grava. Dois consumos simultâneos da MESMA bobina
- * podem se sobrescrever; o ideal futuro é uma função no banco que faça isso de forma atômica.)
+ * Usa a RPC atômica `consumir_bobina_wip_atomico` quando disponível (pós-SQL Multi-Tenant)
+ * e mantém fallback seguro para o modo anterior antes da migração SQL.
  */
 export async function consumirBobinaWip(
   params: ConsumoBobinaWipParams
 ): Promise<BobinaSemiAcabada | null> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const idx = sb.wipBobinas.findIndex((b) => b.id === params.bobinaId);
+    if (idx < 0) throw new Error("Bobina não encontrada no estoque.");
+    const bobina = sb.wipBobinas[idx];
+    const pesoAtual = Number(bobina.peso_liquido_kg) || 0;
+    const pesoGasto = Math.min(pesoAtual, Math.max(0, params.pesoConsumidoKg));
+    const novoSaldo = Math.max(0, pesoAtual - pesoGasto);
+    const deveFinalizar = params.baixaTotal || novoSaldo <= 0.1;
+    const updated: BobinaSemiAcabada = {
+      ...bobina,
+      peso_liquido_kg: deveFinalizar ? 0 : Number(novoSaldo.toFixed(2)),
+      status: deveFinalizar ? "CONSUMIDA" : "DISPONIVEL",
+      updated_at: new Date().toISOString(),
+    };
+    sb.wipBobinas[idx] = updated;
+    await saveMovimentacaoEstoque({
+      tipo_movimento: "CONSUMO_PRODUCAO",
+      tipo_item: "SEMIACABADO",
+      op_id: params.opId || bobina.op_id,
+      setor: params.setor || bobina.setor_destino,
+      quantidade: pesoGasto,
+      documento_referencia: bobina.numero_bobina,
+      observacao: `Consumo Demo (${pesoGasto.toFixed(1)} kg) da bobina ${bobina.numero_bobina}`,
+    });
+    return updated;
+  }
   try {
+    // Tenta primeiro a RPC atômica (elimina condição de corrida entre balanças)
+    try {
+      const rpcRes = await rest("rpc/consumir_bobina_wip_atomico", {
+        method: "POST",
+        body: {
+          p_bobina_id: params.bobinaId,
+          p_peso_consumido: params.pesoConsumidoKg,
+          p_baixa_total: params.baixaTotal,
+          p_op_id: params.opId || null,
+          p_setor: params.setor || null,
+          p_maquina_nome: params.maquinaNome || null,
+          p_operador: params.operador || null,
+        },
+      });
+      if (rpcRes.ok) {
+        return (await rpcRes.json()) as BobinaSemiAcabada;
+      }
+      if (rpcRes.status !== 404) {
+        const errText = await rpcRes.text();
+        if (!errText.includes("PGRST202") && !errText.includes("42883")) {
+          throw new Error(`Erro ao baixar bobina WIP: ${errText}`);
+        }
+      }
+    } catch (rpcErr) {
+      if (rpcErr instanceof Error && rpcErr.message.startsWith("Erro ao baixar bobina WIP:")) {
+        throw rpcErr;
+      }
+    }
+
     const getRes = await rest(
-      `estoque_semiacabados?id=eq.${encodeURIComponent(params.bobinaId)}&select=*`
+      `estoque_semiacabados?id=eq.${encodeURIComponent(params.bobinaId)}${tenantFilter()}&select=*`
     );
     if (!getRes.ok) {
       throw new Error("Bobina não encontrada no estoque semiacabado.");
@@ -1081,7 +1317,7 @@ export async function consumirBobinaWip(
     };
 
     const patchRes = await rest(
-      `estoque_semiacabados?id=eq.${encodeURIComponent(params.bobinaId)}&select=*`,
+      `estoque_semiacabados?id=eq.${encodeURIComponent(params.bobinaId)}${tenantFilter()}&select=*`,
       { method: "PATCH", body: updateBody, prefer: "return=representation" }
     );
 
@@ -1117,7 +1353,12 @@ export async function consumirBobinaWip(
 }
 
 export async function deleteBobinaWIP(id: string): Promise<void> {
-  const res = await rest(`estoque_semiacabados?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
+  const sb = getSandboxDatabase();
+  if (sb) {
+    sb.wipBobinas = sb.wipBobinas.filter((b) => b.id !== id);
+    return;
+  }
+  const res = await rest(`estoque_semiacabados?id=eq.${encodeURIComponent(id)}${tenantFilter()}`, { method: "DELETE" });
   if (!res.ok) throw await failure(res, "Não foi possível excluir a bobina WIP.");
 }
 
@@ -1126,8 +1367,10 @@ export async function deleteBobinaWIP(id: string): Promise<void> {
 // ============================================================================
 
 export async function loadMovimentacoesEstoque(limit: number = 100): Promise<MovimentacaoEstoque[]> {
+  const sb = getSandboxDatabase();
+  if (sb) return sb.movimentacoes.slice(0, limit);
   try {
-    const res = await rest(`estoque_movimentacoes?select=*&order=created_at.desc&limit=${limit}`);
+    const res = await rest(`estoque_movimentacoes?select=*${tenantFilter()}&order=created_at.desc&limit=${limit}`);
     if (!res.ok) throw await failure(res, "Não foi possível carregar as movimentações de estoque.");
     return await rows<MovimentacaoEstoque>(res);
   } catch (err) {
@@ -1137,9 +1380,29 @@ export async function loadMovimentacoesEstoque(limit: number = 100): Promise<Mov
 }
 
 export async function saveMovimentacaoEstoque(mov: Partial<MovimentacaoEstoque>): Promise<MovimentacaoEstoque> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const created: MovimentacaoEstoque = {
+      id: `mov-${Date.now().toString(36)}`,
+      tipo_movimento: mov.tipo_movimento || "CONSUMO_PRODUCAO",
+      tipo_item: mov.tipo_item || "INSUMO",
+      item_id: mov.item_id || null,
+      item_nome: mov.item_nome || null,
+      op_id: mov.op_id || null,
+      setor: mov.setor || null,
+      quantidade: Number(mov.quantidade) || 0,
+      unidade: mov.unidade || "KG",
+      custo_unitario: Number(mov.custo_unitario) || 0,
+      documento_referencia: mov.documento_referencia || null,
+      observacao: mov.observacao || null,
+      created_at: new Date().toISOString(),
+    };
+    sb.movimentacoes.unshift(created);
+    return created;
+  }
   const res = await rest("estoque_movimentacoes?select=*", {
     method: "POST",
-    body: {
+    body: withTenantPayload({
       tipo_movimento: mov.tipo_movimento,
       tipo_item: mov.tipo_item || "INSUMO",
       item_id: mov.item_id || null,
@@ -1149,7 +1412,7 @@ export async function saveMovimentacaoEstoque(mov: Partial<MovimentacaoEstoque>)
       custo_unitario: Number(mov.custo_unitario) || 0,
       documento_referencia: mov.documento_referencia || null,
       observacao: mov.observacao || null,
-    },
+    }),
     prefer: "return=representation",
   });
   if (!res.ok) throw await failure(res, "Erro ao salvar movimentação de estoque.");
@@ -1170,4 +1433,32 @@ export async function savePalete(palete: PaleteRomaneio, updatedAt?: string): Pr
 
 export async function deletePalete(paleteId: string): Promise<void> {
   await deleteStorage(`palete:${paleteId}`, "Não foi possível excluir o palete.");
+}
+
+// ============================================================================
+// SAAS WHITE-LABEL & MULTI-TENANT CONFIGS
+// ============================================================================
+
+export async function saveTenantBranding(
+  branding: TenantBranding,
+  updatedAt?: string
+): Promise<WriteResult> {
+  return writeStorage(
+    TENANT_BRANDING_STORAGE_KEY,
+    { ...branding, updatedAt: new Date().toISOString() },
+    updatedAt,
+    "Não foi possível salvar a identidade White-Label da empresa."
+  );
+}
+
+export async function saveSaasTenantsRegistry(
+  tenants: SaasTenantRecord[],
+  updatedAt?: string
+): Promise<WriteResult> {
+  return writeStorage(
+    SAAS_TENANTS_STORAGE_KEY,
+    tenants,
+    updatedAt,
+    "Não foi possível salvar o registro de empresas SaaS."
+  );
 }

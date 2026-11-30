@@ -12,14 +12,16 @@ import {
   Package,
   Tag,
 } from "lucide-react";
-import { PaleteRomaneio, Machine } from "../types/forpack";
+import { Order, PaleteRomaneio, Machine } from "../types/forpack";
 import { printOfficialRomaneio } from "./PaleteRomaneioModal";
 import { EtiquetaZebraModal } from "./EtiquetaBobinaZebra";
+import { findOrderForPalete } from "../utils/formatters";
 import { isMachineMatch, getFullSectorDestinoName } from "../utils/formatters";
 
 interface PaletesListViewProps {
   paletes: PaleteRomaneio[];
   machines: Machine[];
+  orders?: Order[];
   onOpenPaleteModal: (palete: PaleteRomaneio | null, machine?: Machine | null) => void;
   onDeletePalete?: (paleteId: string) => Promise<void>;
   selectedSector?: string;
@@ -28,6 +30,7 @@ interface PaletesListViewProps {
 export function PaletesListView({
   paletes,
   machines,
+  orders = [],
   onOpenPaleteModal,
   onDeletePalete,
   selectedSector,
@@ -365,7 +368,7 @@ export function PaletesListView({
                             type="button"
                             onClick={() => printOfficialRomaneio(palete)}
                             className="p-1.5 text-slate-600 hover:text-blue-700 hover:bg-blue-50 rounded-md border border-slate-200 transition cursor-pointer"
-                            title="Imprimir Romaneio Oficial Forpack"
+                            title="Imprimir Romaneio Oficial"
                           >
                             <Printer className="w-4 h-4" />
                           </button>
@@ -411,6 +414,7 @@ export function PaletesListView({
         <EtiquetaZebraModal
           isOpen={Boolean(zebraPalete)}
           onClose={() => setZebraPalete(null)}
+          order={findOrderForPalete(orders, zebraPalete)}
           palete={zebraPalete}
           allBobinas={zebraPalete.itens.map((it) => ({
             posicao: it.posicao,

@@ -33,6 +33,11 @@ import {
 import { Order, ItemPaleteRomaneio, PaleteRomaneio } from "../types/forpack";
 import { getFullSectorDestinoName } from "../utils/formatters";
 import { getEffectiveOrderDimensions } from "../services/opTechnicalSheetService";
+import {
+  getActiveTenantBranding,
+  getTenantStorageKey,
+  toZplSafeBrand,
+} from "../services/tenantService";
 export { getFullSectorDestinoName };
 
 export interface EtiquetaZebraData {
@@ -78,7 +83,7 @@ export interface EtiquetaZebraData {
 
 export function generateQrCodeSvg(text: string, sizePx: number = 66): string {
   try {
-    const clean = (text || "FORPACK").trim();
+    const clean = (text || getActiveTenantBranding().marcaEtiqueta || "PLANTA").trim();
     const qr = qrCodeEncoder.create(clean, { errorCorrectionLevel: "M" });
     const size = qr.modules.size;
     const margin = 2; // Margem branca de respiro (quiet zone) indispensável para leitura por câmera
@@ -169,7 +174,7 @@ export const ZEBRA_CONFIG_STORAGE_KEY = "forpack_etiqueta_zebra_config";
  */
 export function loadSavedEtiquetaZebraPreferences(): Partial<EtiquetaZebraData> {
   try {
-    const raw = localStorage.getItem(ZEBRA_CONFIG_STORAGE_KEY);
+    const raw = localStorage.getItem(getTenantStorageKey(ZEBRA_CONFIG_STORAGE_KEY));
     if (raw) {
       const parsed = JSON.parse(raw);
       // Remove campos voláteis específicos de OP para garantir que novas OPs sempre peguem dados reais
@@ -212,7 +217,7 @@ export function saveEtiquetaZebraPreferences(config: Partial<EtiquetaZebraData>)
       modoSaidaImpressao: config.modoSaidaImpressao ?? prev.modoSaidaImpressao,
       tipoCodigoBipagem: config.tipoCodigoBipagem ?? prev.tipoCodigoBipagem,
     };
-    localStorage.setItem(ZEBRA_CONFIG_STORAGE_KEY, JSON.stringify(toSave));
+    localStorage.setItem(getTenantStorageKey(ZEBRA_CONFIG_STORAGE_KEY), JSON.stringify(toSave));
   } catch (err) {
     console.warn("Erro ao salvar preferências da Zebra:", err);
   }
@@ -223,7 +228,7 @@ export function saveEtiquetaZebraPreferences(config: Partial<EtiquetaZebraData>)
  */
 export function resetEtiquetaZebraPreferences(): void {
   try {
-    localStorage.removeItem(ZEBRA_CONFIG_STORAGE_KEY);
+    localStorage.removeItem(getTenantStorageKey(ZEBRA_CONFIG_STORAGE_KEY));
   } catch (err) {
     console.warn("Erro ao redefinir preferências da Zebra:", err);
   }
@@ -238,10 +243,23 @@ export function inferEtiquetaZebraData(
   palete?: PaleteRomaneio | null
 ): EtiquetaZebraData {
   // 1. Extração estrita e prioritária do Cliente a partir da OP ou Palete ativa
+  const defaultClientFallback = `CLIENTE ${getActiveTenantBranding().nomeFantasia.toUpperCase()}`;
   let clienteNome = "";
-  if (order?.cliente && order.cliente.trim() && order.cliente !== "Cliente Forpack" && order.cliente !== "FORPACK CLIENTE") {
+  if (
+    order?.cliente &&
+    order.cliente.trim() &&
+    order.cliente !== "Cliente Forpack" &&
+    order.cliente !== "FORPACK CLIENTE" &&
+    order.cliente.toUpperCase() !== defaultClientFallback
+  ) {
     clienteNome = order.cliente.replace(/^[pP]\/\s*/, "").trim().toUpperCase();
-  } else if (palete?.cliente && palete.cliente.trim() && palete.cliente !== "Cliente Forpack" && palete.cliente !== "FORPACK CLIENTE") {
+  } else if (
+    palete?.cliente &&
+    palete.cliente.trim() &&
+    palete.cliente !== "Cliente Forpack" &&
+    palete.cliente !== "FORPACK CLIENTE" &&
+    palete.cliente.toUpperCase() !== defaultClientFallback
+  ) {
     clienteNome = palete.cliente.replace(/^[pP]\/\s*/, "").trim().toUpperCase();
   }
   if (!clienteNome) {
@@ -253,12 +271,18 @@ export function inferEtiquetaZebraData(
   const itemDescricao = rawItemDesc || "PRODUTO ACABADO";
 
   // 3. Extração das medidas (ex: 54X0,08, 63X0,028, 40X0,070)
-  // Prioridade: 1) tamanho digitado no lote/palete, 2) ficha técnica da Extrusão, 3) descrição/fallback
+  // Prioridade: 1) tamanho digitado no lote/palete (quando Extrusão), 2) ficha técnica do setor correspondente (Extrusão/Laminação x Rebobinadeira), 3) descrição/fallback
+  const sectorHint =
+    [palete?.setor, palete?.maquinaNome, palete?.maquinaId]
+      .filter(Boolean)
+      .join(" ")
+      .trim() || undefined;
+  const isExtrusaoPalete = !palete?.setor || palete.setor.toUpperCase().includes("EXTRUS");
   let medidas = "";
-  if (palete?.medidas && palete.medidas.trim()) {
+  if (isExtrusaoPalete && palete?.medidas && palete.medidas.trim()) {
     medidas = palete.medidas.trim().toUpperCase();
   } else {
-    const dims = getEffectiveOrderDimensions(order);
+    const dims = getEffectiveOrderDimensions(order, sectorHint);
     medidas = dims.medidaEtiqueta;
   }
 
@@ -434,6 +458,11 @@ export function buildEtiquetasHtml(
       : (item.codigoBobina || `BOB-${item.posicao.toString().padStart(2, "0")}`);
     const hasBipagem = config.tipoCodigoBipagem !== "nenhum";
 
+    const activeBrand = getActiveTenantBranding();
+    const brandUpper = (activeBrand.marcaEtiqueta || activeBrand.nomeFantasia || "PLANTA").toUpperCase();
+    const brandNormal = activeBrand.marcaEtiqueta || activeBrand.nomeFantasia || "Planta";
+    const brandMono = (activeBrand.sigla?.[0] || brandNormal[0] || "P").toLowerCase();
+
     // Layout dedicado para rolo 100x30x1 (100mm largura x 30mm altura)
     if (is100x30Format) {
       const codeSvg = config.tipoCodigoBipagem === "barcode"
@@ -446,11 +475,11 @@ export function buildEtiquetasHtml(
         <div class="etiqueta-zebra-card format-100x30 is-corte-solda" style="width: ${singleWidthMm}mm; height: ${singleHeightMm}mm;">
           <!-- SEÇÃO PRINCIPAL DE DADOS (ESQUERDA) -->
           <div class="corte-main-section">
-            <!-- LINHA 1: TOPO (FORPACK · ITEM #02 · DATA: 04/11/2026) -->
+            <!-- LINHA 1: TOPO (${brandUpper} · ITEM #02 · DATA: 04/11/2026) -->
             <div class="corte-header-row">
               <div class="corte-brand">
-                <span class="corte-logo-f">f</span>
-                <span class="corte-brand-name">FORPACK</span>
+                <span class="corte-logo-f">${brandMono}</span>
+                <span class="corte-brand-name">${brandUpper}</span>
               </div>
               <div class="corte-item-badge">
                 ITEM #${item.posicao.toString().padStart(2, "0")}
@@ -538,11 +567,11 @@ export function buildEtiquetasHtml(
       <div class="etiqueta-zebra-card format-100x30" style="width: ${singleWidthMm}mm; height: ${singleHeightMm}mm;">
         <!-- COLUNA PRINCIPAL DE DADOS -->
         <div class="card-100x30-main-col">
-          <!-- TOPO: LOGO FORPACK · OP · ITEM / SEQ · DATA -->
+          <!-- TOPO: LOGO · OP · ITEM / SEQ · DATA -->
           <div class="card-header-100x30">
             <div class="header-brand">
-              <span class="logo-badge-f">f</span>
-              <span class="logo-text-bold">FORPACK</span>
+              <span class="logo-badge-f">${brandMono}</span>
+              <span class="logo-text-bold">${brandUpper}</span>
             </div>
             <div class="header-op-bobina">
               ${config.codigoOp ? `<span class="badge-op">OP #${config.codigoOp}</span>` : ""}
@@ -645,12 +674,12 @@ export function buildEtiquetasHtml(
         `}
       </div>
 
-      <!-- LINHA 5: DATA E LOGO FORPACK -->
+      <!-- LINHA 5: DATA E LOGO DA FÁBRICA -->
       <div class="line-5-footer">
         <span class="footer-data">DATA: ${config.dataImpressao}${config.operador ? ` · ${config.operador}` : ""}</span>
         <div class="footer-logo">
-          <span class="footer-logo-circle">f</span>
-          <span class="footer-logo-name">Forpack</span>
+          <span class="footer-logo-circle">${brandMono}</span>
+          <span class="footer-logo-name">${brandNormal}</span>
         </div>
       </div>
 
@@ -725,11 +754,15 @@ export function buildEtiquetasHtml(
       .join("");
   }
 
+  const htmlBrand = getActiveTenantBranding();
+  const htmlBrandTitle = htmlBrand.marcaEtiqueta || htmlBrand.nomeFantasia || "Planta";
+  const htmlBrandBanner = (htmlBrand.razaoSocial || htmlBrand.nomeFantasia || "PLANTA INDUSTRIAL").toUpperCase();
+
   return `<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8" />
-  <title>Etiquetas Bobina Forpack 43x24mm - OP ${config.codigoOp || ""}</title>
+  <title>Etiquetas Bobina ${htmlBrandTitle} 43x24mm - OP ${config.codigoOp || ""}</title>
   <style>
     @page {
       size: ${pageSizeCss};
@@ -1541,7 +1574,7 @@ export function buildEtiquetasHtml(
       <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
         <div>
           <h1 style="margin: 0; font-size: 15px; font-weight: 900; color: #fff; letter-spacing: -0.3px;">
-            🏭 FORPACK EMBALAGENS · IMPRESSÃO DE ETIQUETAS ZEBRA
+            🏭 ${htmlBrandBanner} · IMPRESSÃO DE ETIQUETAS ZEBRA
           </h1>
           <p style="margin: 2px 0 0; font-size: 11.5px; color: #93c5fd;">
             OP: <strong>#${config.codigoOp || "—"}</strong> · ${baseItens.length} etiqueta(s) · Formato: <strong>${is2Col ? "88x24 mm (2 Pistas)" : "43x24 mm"}</strong>
@@ -1641,6 +1674,8 @@ export function generateZplCode(
   config: EtiquetaZebraData
 ): string {
   const list = itens.length > 0 ? itens : [{ posicao: 1, pesoBruto: 0, tara: 1.6, pesoLiquido: 0 }];
+  const zplBrand = toZplSafeBrand();
+  const zplMono = (zplBrand[0] || "P").toLowerCase();
 
   // Orientação ZPL
   let zplOrientation = "^PON";
@@ -1731,9 +1766,9 @@ export function generateZplCode(
 
       return `^FO${xOffset + 20},14^GB22,22,22,B,0^FS
 ^A0N,18,18
-^FR^FO${xOffset + 27},16^FDf^FS
+^FR^FO${xOffset + 27},16^FD${zplMono}^FS
 ^A0N,22,22
-^FO${xOffset + 48},16^FDForpack^FS
+^FO${xOffset + 48},16^FD${zplBrand}^FS
 ^A0N,20,20
 ^FO${xOffset + 225},16^FDITEM #${posStr}^FS
 ^A0N,17,17
@@ -1781,9 +1816,9 @@ ${opFont}
 
     return `^FO${xOffset + 20},14^GB22,22,22,B,0^FS
 ^A0N,18,18
-^FR^FO${xOffset + 27},16^FDf^FS
+^FR^FO${xOffset + 27},16^FD${zplMono}^FS
 ^A0N,22,22
-^FO${xOffset + 48},16^FDForpack^FS
+^FO${xOffset + 48},16^FD${zplBrand}^FS
 ${config.codigoOp ? `^A0N,18,18\n^FO${xOffset + 145},18^FDOP #${config.codigoOp}^FS` : ""}
 ^A0N,18,18
 ^FO${xOffset + (config.codigoOp ? 245 : 145)},18^FD${itemNumStr}^FS
@@ -1835,9 +1870,9 @@ ${config.operador ? `^A0N,15,15\n^FO${xOffset + 465},126^FB${mainWidth - 465},1,
 ^FO${xOffset + 10},138^FDDATA: ${config.dataImpressao}${config.operador ? ` · ${config.operador.toUpperCase()}` : ""}^FS
 ^FO${xOffset + 242},134^GB18,18,18,B,0^FS
 ^A0N,15,15
-^FR^FO${xOffset + 248},136^FDf^FS
+^FR^FO${xOffset + 248},136^FD${zplMono}^FS
 ^A0N,18,18
-^FO${xOffset + 264},136^FDForpack^FS
+^FO${xOffset + 264},136^FD${zplBrand}^FS
 ${traceText ? `^A0N,14,14\n^FO${xOffset + 6},168^FB332,1,0,C^FD${traceText}^FS` : ""}`;
   };
 
@@ -1960,11 +1995,13 @@ export function generateBatScript(
   prnFilename: string,
   printerName: string = "Zebra"
 ): string {
+  const batBrand = toZplSafeBrand().toUpperCase();
+  const batSlug = (getActiveTenantBranding().slug || "planta").replace(/[^a-zA-Z0-9_-]/g, "_");
   return `@echo off
 chcp 65001 > nul
 cls
 echo ===================================================================
-echo   FORPACK EMBALAGENS - ENVIO DIRETO DE ETIQUETAS ZEBRA NO WINDOWS
+echo   ${batBrand} - ENVIO DIRETO DE ETIQUETAS ZEBRA NO WINDOWS
 echo ===================================================================
 echo.
 echo Arquivo de etiquetas selecionado: ${prnFilename}
@@ -1999,7 +2036,7 @@ public class RawPrint {
   public static bool Send(string pName, string fPath) {
     byte[] data = File.ReadAllBytes(fPath); IntPtr h;
     if (!OpenPrinter(pName, out h, IntPtr.Zero)) return false;
-    DOCINFOA di = new DOCINFOA(); di.pDocName = \"Etiquetas_Forpack\"; di.pDataType = \"RAW\";
+    DOCINFOA di = new DOCINFOA(); di.pDocName = \"Etiquetas_${batSlug}\"; di.pDataType = \"RAW\";
     if (StartDocPrinter(h, 1, di)) {
       if (StartPagePrinter(h)) {
         IntPtr pB = Marshal.AllocCoTaskMem(data.Length); Marshal.Copy(data, 0, pB, data.Length); int w;
@@ -2312,7 +2349,7 @@ export function EtiquetaZebraModal({
                 )}
               </div>
               <h3 className="text-base font-bold text-white tracking-tight">
-                Etiqueta Adesiva de Bobina · Padrão Forpack
+                Etiqueta Adesiva de Bobina · Padrão {getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia}
               </h3>
             </div>
           </div>
@@ -2757,10 +2794,10 @@ export function EtiquetaZebraModal({
                             <div className="flex items-center justify-between line-none pb-0.5">
                               <div className="flex items-center gap-1.5">
                                 <span className="w-3.5 h-3.5 bg-black text-white rounded-full flex items-center justify-center font-bold font-serif text-[8px] leading-none">
-                                  f
+                                  {(getActiveTenantBranding().sigla?.[0] || getActiveTenantBranding().nomeFantasia?.[0] || "P").toLowerCase()}
                                 </span>
                                 <span className="font-black text-[11px] tracking-tight text-black">
-                                  FORPACK
+                                  {(getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia || "PLANTA").toUpperCase()}
                                 </span>
                               </div>
                               <div className="font-black text-[10px] text-black">
@@ -2880,10 +2917,10 @@ export function EtiquetaZebraModal({
                             <div className="flex items-center justify-between border-b border-slate-300 pb-0.5">
                               <div className="flex items-center gap-1">
                                 <span className="w-3.5 h-3.5 bg-black text-white rounded-full flex items-center justify-center font-bold font-serif text-[7.5px] leading-none pb-0.5">
-                                  f
+                                  {(getActiveTenantBranding().sigla?.[0] || getActiveTenantBranding().nomeFantasia?.[0] || "P").toLowerCase()}
                                 </span>
                                 <span className="font-black text-[9.5px] tracking-tight text-slate-900">
-                                  FORPACK
+                                  {(getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia || "PLANTA").toUpperCase()}
                                 </span>
                               </div>
                               <div className="flex items-center gap-1.5 font-mono text-[8px] whitespace-nowrap">
@@ -3026,10 +3063,10 @@ export function EtiquetaZebraModal({
                               </span>
                               <div className="flex items-center gap-1">
                                 <span className="w-2.5 h-2.5 bg-black text-white rounded-full flex items-center justify-center font-bold font-serif text-[6px] leading-none pb-0.5">
-                                  f
+                                  {(getActiveTenantBranding().sigla?.[0] || getActiveTenantBranding().nomeFantasia?.[0] || "P").toLowerCase()}
                                 </span>
                                 <span className="font-black text-[7.5px] tracking-tight text-slate-900">
-                                  Forpack
+                                  {getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia || "Planta"}
                                 </span>
                               </div>
                             </div>
@@ -3086,10 +3123,10 @@ export function EtiquetaZebraModal({
                                 </span>
                                 <div className="flex items-center gap-1">
                                   <span className="w-2.5 h-2.5 bg-black text-white rounded-full flex items-center justify-center font-bold font-serif text-[6px] leading-none pb-0.5">
-                                    f
+                                    {(getActiveTenantBranding().sigla?.[0] || getActiveTenantBranding().nomeFantasia?.[0] || "P").toLowerCase()}
                                   </span>
                                   <span className="font-black text-[7.5px] tracking-tight text-slate-900">
-                                    Forpack
+                                    {getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia || "Planta"}
                                   </span>
                                 </div>
                               </div>
@@ -3367,7 +3404,7 @@ export function EtiquetaZebraModal({
                           className="w-20 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-[11px] font-bold text-slate-900"
                         />
                         <span className="text-[11px] text-slate-600 font-semibold">mm</span>
-                        <span className="text-[9.5px] text-slate-400 ml-auto">Padrão Forpack: 2,0 mm</span>
+                        <span className="text-[9.5px] text-slate-400 ml-auto">Padrão de fábrica: 2,0 mm</span>
                       </div>
                     </div>
                   </div>
@@ -4039,7 +4076,7 @@ export function EtiquetaZebraModal({
                   </h4>
                 </div>
                 <p className="text-[12px] leading-relaxed text-amber-900">
-                  O rolo físico da fábrica Forpack possui <strong>2 etiquetas lado a lado (88 mm de largura total)</strong> por <strong>24 mm de altura (avanço)</strong>. Como a largura (88mm) é maior que a altura (24mm), o Google Chrome e o Windows interpretam a página como <em>"Paisagem"</em>. Se o driver da Zebra esperar <em>"Retrato"</em>, ele rotaciona o conteúdo em 90°, imprimindo o texto na vertical através das etiquetas.
+                  O rolo físico padrão possui <strong>2 etiquetas lado a lado (88 mm de largura total)</strong> por <strong>24 mm de altura (avanço)</strong>. Como a largura (88mm) é maior que a altura (24mm), o Google Chrome e o Windows interpretam a página como <em>"Paisagem"</em>. Se o driver da Zebra esperar <em>"Retrato"</em>, ele rotaciona o conteúdo em 90°, imprimindo o texto na vertical através das etiquetas.
                 </p>
               </div>
 

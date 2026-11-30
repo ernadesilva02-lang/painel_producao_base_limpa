@@ -10,6 +10,7 @@ import {
 } from "../types/forpack";
 import { orderBalance } from "../utils/formatters";
 import { loadInsumos } from "../services/supabaseApi";
+import { getActiveTenantBranding } from "../services/tenantService";
 import {
   findMatchingInsumo,
   getOpWipBobinas,
@@ -1022,7 +1023,7 @@ export function TechnicalClosureModal({
                     <div className="flex items-start justify-between border-b-2 border-slate-800 pb-4">
                       <div>
                         <h1 className="text-xl font-black tracking-tight text-slate-900">
-                          FORPACK INDÚSTRIA DE EMBALAGENS
+                          {getActiveTenantBranding().razaoSocial || getActiveTenantBranding().nomeFantasia}
                         </h1>
                         <p className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">
                           Controle de Qualidade & Certificado de Expedição Industrial
@@ -1170,7 +1171,7 @@ export function TechnicalClosureModal({
         {/* RODAPÉ GERAL */}
         <div className="px-6 py-3 bg-slate-50 border-t border-slate-200 flex items-center justify-between shrink-0">
           <span className="text-xs text-slate-500">
-            Forpack Industrial • Gestão Integrada de PCP, Estoque e Qualidade
+            {getActiveTenantBranding().nomeFantasia} · {getActiveTenantBranding().subtitulo} • PCP, Estoque e Qualidade
           </span>
           <button
             onClick={onClose}

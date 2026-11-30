@@ -2,6 +2,7 @@ import React from "react";
 import { Printer, Download } from "lucide-react";
 import { Production, Machine, SECTORS } from "../types/forpack";
 import { date, kg, number } from "../utils/formatters";
+import { formatTenantHeaderIdentity } from "../services/tenantService";
 
 export function LossTable({
   title,
@@ -158,7 +159,7 @@ export function DailySectorReport({
     <section className="daily-sector-report">
       <header className="daily-print-heading">
         <div>
-          <strong>FORPACK · GUAIÚBA</strong>
+          <strong>{formatTenantHeaderIdentity()}</strong>
           <span>Relatório diário de produção</span>
         </div>
         <div>
@@ -247,7 +248,7 @@ export function DailySectorReport({
       )}
       {sectors.length > 0 && (
         <footer className="daily-report-footer">
-          <span>FORPACK · GUAIÚBA — dados salvos automaticamente e compartilhados entre todos que usam este painel</span>
+          <span>{formatTenantHeaderIdentity()} — dados salvos automaticamente e compartilhados entre todos que usam este painel</span>
           <strong>
             {records.length} apontamento(s) · Total geral: {kg(grandTotal)}
           </strong>

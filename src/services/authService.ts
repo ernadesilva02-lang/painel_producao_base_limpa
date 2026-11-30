@@ -4,6 +4,8 @@ import {
   setAccessTokenProvider,
   setUnauthorizedHandler,
 } from "./supabaseApi";
+import { getActiveTenantBranding } from "./tenantService";
+import { clearTenantSession } from "./tenantSessionService";
 
 export interface AuthUser {
   id: string;
@@ -77,6 +79,7 @@ function applySession(session: AuthSession | null) {
     }
     setAccessTokenProvider(null);
     clearRefreshTimer();
+    clearTenantSession();
   }
   notifySessionListeners(session);
 }
@@ -265,8 +268,27 @@ export async function signOut(): Promise<void> {
   }
 }
 
+export function createDemoSession(): AuthSession {
+  const session: AuthSession = {
+    access_token: "sandbox-demo-token",
+    refresh_token: "sandbox-demo-refresh",
+    expires_at: Date.now() + 24 * 60 * 60 * 1000,
+    user: {
+      id: "demo-founder-user",
+      email: "demo@saas-embalagens.com",
+      name: "Diretor Demo (Sandbox)",
+    },
+  };
+  currentSession = session;
+  setAccessTokenProvider(null);
+  clearRefreshTimer();
+  notifySessionListeners(session);
+  return session;
+}
+
 export function getDisplayInitials(user?: AuthUser | null): string {
-  const source = (user?.name || user?.email || "FP").trim();
+  const fallbackSigla = getActiveTenantBranding().sigla || "PL";
+  const source = (user?.name || user?.email || fallbackSigla).trim();
   const parts = source.split(/\s+/).filter(Boolean);
   if (parts.length >= 2) {
     return `${parts[0][0]}${parts[1][0]}`.toUpperCase();

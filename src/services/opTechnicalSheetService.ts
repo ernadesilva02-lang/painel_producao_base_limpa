@@ -395,55 +395,157 @@ export function getNextRevisionCode(current?: string): string {
   return `Rev. ${String.fromCharCode(code + 1)}`;
 }
 
+function formatEtiquetaMedidas(larguraMm: number, espessuraMicras: number): string {
+  const larguraCm = Number((larguraMm / 10).toFixed(1))
+    .toString()
+    .replace(".", ",")
+    .replace(/,0$/, "");
+  const espMm = Number((espessuraMicras / 1000).toFixed(3))
+    .toString()
+    .replace(".", ",");
+  return `${larguraCm}X${espMm}`;
+}
+
 /**
- * Extrai dimensões técnicas priorizando a Ficha de Extrusão estruturada da OP,
- * com fallback automático para a descrição do item (compatibilidade com OPs antigas).
+ * Extrai dimensões técnicas priorizando a ficha do setor correspondente
+ * (Rebobinadeira usa `rebobinadeira.larguraFinalMm`; Extrusão usa `extrusao.larguraBobinaFinalMm`),
+ * com fallback automático para a descrição do item.
  */
-export function getEffectiveOrderDimensions(order?: Order | null): {
+export function getEffectiveOrderDimensions(
+  order?: Order | null,
+  targetSector?: string | null
+): {
   larguraMm: number | null;
   espessuraMicras: number | null;
   medidaEtiqueta: string;
   fromSheet: boolean;
 } {
   const ext = order?.fichaSetores?.extrusao;
-  const sheetLarg = ext?.larguraBobinaFinalMm ? Number(ext.larguraBobinaFinalMm) : null;
-  const sheetEsp = ext?.espessuraMicras ? Number(ext.espessuraMicras) : null;
+  const reb = order?.fichaSetores?.rebobinadeira;
+  const corte = order?.fichaSetores?.corte;
 
-  if (sheetLarg && sheetLarg > 0 && sheetEsp && sheetEsp > 0) {
-    const larguraCm = Number((sheetLarg / 10).toFixed(1)).toString().replace(".", ",").replace(/,0$/, "");
-    const espMm = Number((sheetEsp / 1000).toFixed(3)).toString().replace(".", ",");
+  const sectorUpper = String(targetSector || "").toUpperCase();
+  const isRebobinadeira = sectorUpper.includes("REBOBIN") || /\bRB\d*\b/.test(sectorUpper);
+  const isCorte = sectorUpper.includes("CORTE") || sectorUpper.includes("SOLDA");
+
+  const extLarg = ext?.larguraBobinaFinalMm && Number(ext.larguraBobinaFinalMm) > 0
+    ? Number(ext.larguraBobinaFinalMm)
+    : null;
+  const rebLarg = reb?.larguraFinalMm && Number(reb.larguraFinalMm) > 0
+    ? Number(reb.larguraFinalMm)
+    : null;
+  const sheetEsp = ext?.espessuraMicras && Number(ext.espessuraMicras) > 0
+    ? Number(ext.espessuraMicras)
+    : null;
+
+  const desc = (order?.descricaoItem || "").trim();
+  const dimMatch = desc.match(/(\d+(?:[.,]\d+)?)\s*[xX*]\s*(\d+(?:[.,]\d+)?)/);
+  const descRawL = dimMatch ? parseFloat(dimMatch[1].replace(",", ".")) : NaN;
+  const descRawE = dimMatch ? parseFloat(dimMatch[2].replace(",", ".")) : NaN;
+  const descLarguraMm = !isNaN(descRawL) && descRawL > 0
+    ? (descRawL < 200 ? Math.round(descRawL * 10) : descRawL)
+    : null;
+  const descEspMicras = !isNaN(descRawE) && descRawE > 0
+    ? (descRawE < 1 ? Math.round(descRawE * 1000) : descRawE)
+    : null;
+  const descMedida = dimMatch
+    ? `${dimMatch[1].replace(/\s+/g, "")}X${dimMatch[2].replace(/\s+/g, "")}`.toUpperCase()
+    : null;
+  const matchMicras = desc.match(/(\d+)\s*(?:mic|µm)/i);
+  const fallbackEspMicras = descEspMicras || (matchMicras ? Number(matchMicras[1]) : null);
+
+  if (isRebobinadeira) {
+    const effectiveEsp = sheetEsp || fallbackEspMicras;
+    if (rebLarg && effectiveEsp) {
+      return {
+        larguraMm: rebLarg,
+        espessuraMicras: effectiveEsp,
+        medidaEtiqueta: formatEtiquetaMedidas(rebLarg, effectiveEsp),
+        fromSheet: true,
+      };
+    }
+    if (descLarguraMm && effectiveEsp) {
+      return {
+        larguraMm: rebLarg || descLarguraMm,
+        espessuraMicras: effectiveEsp,
+        medidaEtiqueta: formatEtiquetaMedidas(rebLarg || descLarguraMm, effectiveEsp),
+        fromSheet: Boolean(rebLarg),
+      };
+    }
+    if (descMedida) {
+      return {
+        larguraMm: rebLarg || descLarguraMm,
+        espessuraMicras: effectiveEsp,
+        medidaEtiqueta: descMedida,
+        fromSheet: Boolean(rebLarg || sheetEsp),
+      };
+    }
+    if (extLarg && effectiveEsp) {
+      return {
+        larguraMm: rebLarg || extLarg,
+        espessuraMicras: effectiveEsp,
+        medidaEtiqueta: formatEtiquetaMedidas(rebLarg || extLarg, effectiveEsp),
+        fromSheet: Boolean(rebLarg || sheetEsp),
+      };
+    }
+    return {
+      larguraMm: rebLarg || extLarg || null,
+      espessuraMicras: effectiveEsp,
+      medidaEtiqueta: "54X0,08",
+      fromSheet: Boolean(rebLarg || sheetEsp),
+    };
+  }
+
+  if (isCorte && corte?.medidasSaco) {
+    const corteMatch = corte.medidasSaco.trim().match(/(\d+(?:[.,]\d+)?\s*[xX*]\s*\d+(?:[.,]\d+)?(?:\s*[xX*]\s*\d+(?:[.,]\d+)?)?)/);
+    if (corteMatch) {
+      return {
+        larguraMm: descLarguraMm || extLarg,
+        espessuraMicras: sheetEsp || fallbackEspMicras,
+        medidaEtiqueta: corteMatch[1].replace(/\s+/g, "").toUpperCase(),
+        fromSheet: true,
+      };
+    }
+  }
+
+  const sheetLarg = extLarg;
+  const effectiveNonRebEsp = sheetEsp || fallbackEspMicras;
+
+  if (sheetLarg && sheetLarg > 0) {
+    if (effectiveNonRebEsp && effectiveNonRebEsp > 0) {
+      return {
+        larguraMm: sheetLarg,
+        espessuraMicras: effectiveNonRebEsp,
+        medidaEtiqueta: formatEtiquetaMedidas(sheetLarg, effectiveNonRebEsp),
+        fromSheet: true,
+      };
+    }
+    const larguraCm = Number((sheetLarg / 10).toFixed(1))
+      .toString()
+      .replace(".", ",")
+      .replace(/,0$/, "");
     return {
       larguraMm: sheetLarg,
-      espessuraMicras: sheetEsp,
-      medidaEtiqueta: `${larguraCm}X${espMm}`,
+      espessuraMicras: null,
+      medidaEtiqueta: larguraCm,
       fromSheet: true,
     };
   }
 
-  // Fallback para campos legados ou descrição textual
-  const desc = (order?.descricaoItem || "").trim();
-  const dimMatch = desc.match(/(\d+(?:[.,]\d+)?)\s*[xX*]\s*(\d+(?:[.,]\d+)?)/);
-  if (dimMatch) {
-    const rawL = parseFloat(dimMatch[1].replace(",", "."));
-    const rawE = parseFloat(dimMatch[2].replace(",", "."));
-    const larguraMm = !isNaN(rawL) && rawL > 0 ? (rawL < 200 ? Math.round(rawL * 10) : rawL) : null;
-    const espessuraMicras = !isNaN(rawE) && rawE > 0 ? (rawE < 1 ? Math.round(rawE * 1000) : rawE) : null;
+  if (dimMatch && descMedida) {
     return {
-      larguraMm: sheetLarg || larguraMm,
-      espessuraMicras: sheetEsp || espessuraMicras,
-      medidaEtiqueta: `${dimMatch[1].replace(/\s+/g, "")}X${dimMatch[2].replace(/\s+/g, "")}`.toUpperCase(),
-      fromSheet: Boolean(sheetLarg || sheetEsp),
+      larguraMm: descLarguraMm,
+      espessuraMicras: sheetEsp || descEspMicras,
+      medidaEtiqueta: descMedida,
+      fromSheet: Boolean(sheetEsp),
     };
   }
 
-  const matchMicras = desc.match(/(\d+)\s*(?:mic|µm)/i);
   return {
-    larguraMm: sheetLarg || null,
-    espessuraMicras: sheetEsp || (matchMicras ? Number(matchMicras[1]) : null),
-    medidaEtiqueta: sheetLarg && sheetEsp
-      ? `${Math.round(sheetLarg / 10)}X${(sheetEsp / 1000).toFixed(2).replace(".", ",")}`
-      : "54X0,08",
-    fromSheet: Boolean(sheetLarg || sheetEsp),
+    larguraMm: null,
+    espessuraMicras: effectiveNonRebEsp || null,
+    medidaEtiqueta: "54X0,08",
+    fromSheet: Boolean(sheetEsp),
   };
 }
 

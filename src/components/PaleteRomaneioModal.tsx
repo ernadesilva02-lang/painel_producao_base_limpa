@@ -63,6 +63,7 @@ import {
   inferEtiquetaZebraData,
   EtiquetaBobinaItem,
 } from "./EtiquetaBobinaZebra";
+import { getActiveTenantBranding, getTenantStorageKey } from "../services/tenantService";
 import { getEffectiveOrderDimensions } from "../services/opTechnicalSheetService";
 
 // Metadados visuais por setor fabril
@@ -151,9 +152,14 @@ interface PaleteRomaneioModalProps {
   totals?: Map<string, Totals>;
 }
 
-// Extrai medidas/tamanho inicial a partir da descrição ou campos técnicos da OP (ex: 40X0,070 ou 54X0,08)
+// Extrai medidas/tamanho inicial priorizando a largura da bobina final na ficha de Extrusão (fallback para descrição da OP)
 export function extractMedidasFromOrder(order?: Order | null): string {
   if (!order) return "";
+  const extLarg = order.fichaSetores?.extrusao?.larguraBobinaFinalMm;
+  if (extLarg && Number(extLarg) > 0) {
+    const dims = getEffectiveOrderDimensions(order, "EXTRUSÃO");
+    if (dims.medidaEtiqueta) return dims.medidaEtiqueta;
+  }
   const desc = order.descricaoItem || "";
   const match = desc.match(/(\d+(?:[.,]\d+)?\s*[xX*]\s*\d+(?:[.,]\d+)?)/);
   if (match) {
@@ -311,7 +317,73 @@ export function PaleteRomaneioModal({
 
   const currentSectorUpper = (selectedMachine?.setor || initialPalete?.setor || machine?.setor || "").toUpperCase();
   const isExtrusao = Boolean(currentSectorUpper.includes("EXTRUS"));
+  const isImpressao = Boolean(currentSectorUpper.includes("IMPRESS"));
+  const isLaminacao = Boolean(currentSectorUpper.includes("LAMIN"));
+  const isLoteSetor = isExtrusao || isImpressao || isLaminacao;
   const isCorteSolda = Boolean(currentSectorUpper.includes("CORTE") || currentSectorUpper.includes("SOLDA"));
+  const [showAllMachineSectors, setShowAllMachineSectors] = useState(false);
+
+  const normalizeMachineSectorKey = (s?: string): string => {
+    const up = String(s || "").toUpperCase();
+    if (up.includes("EXTRUS")) return "EXTRUSÃO";
+    if (up.includes("IMPRESS")) return "IMPRESSÃO";
+    if (up.includes("LAMIN")) return "LAMINAÇÃO";
+    if (up.includes("REBOBIN")) return "REBOBINADEIRA";
+    if (up.includes("CORTE") || up.includes("SOLDA")) return "CORTE";
+    return up.trim() || "OUTROS";
+  };
+
+  const activeMachineSectorKey = normalizeMachineSectorKey(selectedMachine?.setor || machine?.setor);
+  const sectorLabelMap: Record<string, string> = {
+    EXTRUSÃO: "Extrusão",
+    IMPRESSÃO: "Impressão",
+    LAMINAÇÃO: "Laminação",
+    REBOBINADEIRA: "Rebobinadeira",
+    CORTE: "Corte / Solda",
+  };
+  const activeMachineSectorLabel = sectorLabelMap[activeMachineSectorKey] || activeMachineSectorKey;
+
+  const sectorFilteredMachines = useMemo(() => {
+    const list = machines.filter(
+      (m) => normalizeMachineSectorKey(m.setor) === activeMachineSectorKey
+    );
+    if (selectedMachine?.id && !list.some((m) => m.id === selectedMachine.id)) {
+      return [selectedMachine, ...list];
+    }
+    return list;
+  }, [machines, activeMachineSectorKey, selectedMachine]);
+
+  const machinesGroupedBySector = useMemo(() => {
+    const orderKeys = ["EXTRUSÃO", "IMPRESSÃO", "LAMINAÇÃO", "REBOBINADEIRA", "CORTE"];
+    const sortedKeys = [
+      activeMachineSectorKey,
+      ...orderKeys.filter((k) => k !== activeMachineSectorKey),
+    ];
+    const groups = new Map<string, Machine[]>();
+    for (const m of machines) {
+      const k = normalizeMachineSectorKey(m.setor);
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k)!.push(m);
+    }
+    const result: Array<{ sectorKey: string; label: string; items: Machine[] }> = [];
+    for (const k of sortedKeys) {
+      const items = groups.get(k);
+      if (items && items.length > 0) {
+        result.push({
+          sectorKey: k,
+          label: sectorLabelMap[k] || k,
+          items,
+        });
+        groups.delete(k);
+      }
+    }
+    for (const [k, items] of groups.entries()) {
+      if (items.length > 0) {
+        result.push({ sectorKey: k, label: sectorLabelMap[k] || k, items });
+      }
+    }
+    return result;
+  }, [machines, activeMachineSectorKey]);
 
   const [setorDestino, setSetorDestino] = useState<string>(() => {
     if (initialPalete?.setorDestino) return getFullSectorDestinoName(initialPalete.setorDestino);
@@ -374,7 +446,7 @@ export function PaleteRomaneioModal({
   const [selectedBobinaForLabel, setSelectedBobinaForLabel] = useState<EtiquetaBobinaItem | null>(null);
   const [autoPrintZebra, setAutoPrintZebra] = useState<boolean>(() => {
     try {
-      return localStorage.getItem("forpack_auto_print_zebra") === "true";
+      return localStorage.getItem(getTenantStorageKey("forpack_auto_print_zebra")) === "true";
     } catch {
       return false;
     }
@@ -383,7 +455,7 @@ export function PaleteRomaneioModal({
   const toggleAutoPrintZebra = (val: boolean) => {
     setAutoPrintZebra(val);
     try {
-      localStorage.setItem("forpack_auto_print_zebra", String(val));
+      localStorage.setItem(getTenantStorageKey("forpack_auto_print_zebra"), String(val));
     } catch {}
   };
 
@@ -698,6 +770,7 @@ export function PaleteRomaneioModal({
       return;
     }
     initializedKeyRef.current = currentKey;
+    setShowAllMachineSectors(false);
 
     if (initialPalete) {
       setPaleteId(initialPalete.id);
@@ -725,7 +798,7 @@ export function PaleteRomaneioModal({
       // Recupera itens do palete ou de rascunho local mais recente se houver
       let loadedItens = initialPalete.itens || [];
       try {
-        const localDraft = localStorage.getItem(`forpack_draft_palete_${initialPalete.id}`);
+        const localDraft = localStorage.getItem(getTenantStorageKey(`forpack_draft_palete_${initialPalete.id}`));
         if (localDraft) {
           const parsed = JSON.parse(localDraft) as PaleteRomaneio;
           if (Array.isArray(parsed.itens) && parsed.itens.length > loadedItens.length) {
@@ -887,7 +960,7 @@ export function PaleteRomaneioModal({
       opId: op?.id || initialPalete?.opId || "",
       numeroOp: op?.numeroOp || initialPalete?.numeroOp || "",
       numeroPedido: op?.numeroPedido || initialPalete?.numeroPedido || "",
-      cliente: op?.cliente || initialPalete?.cliente || "FORPACK CLIENTE",
+      cliente: op?.cliente || initialPalete?.cliente || `CLIENTE ${getActiveTenantBranding().nomeFantasia.toUpperCase()}`,
       descricaoItem: op?.descricaoItem || initialPalete?.descricaoItem || (isExtrusao ? "BOBINA SEMI-ACABADA" : "PRODUTO ACABADO"),
       maquinaId: selectedMachine.id,
       maquinaNome: selectedMachine.name,
@@ -909,7 +982,7 @@ export function PaleteRomaneioModal({
       bobinaMaeOrigem: selectedMotherBobinas.map((b) => b.numero_bobina).join(", ") || initialPalete?.bobinaMaeOrigem,
       bobinasMaeConsumidas: selectedMotherBobinaIds.length > 0 ? selectedMotherBobinaIds : initialPalete?.bobinasMaeConsumidas,
       bobinasMaeConsumidasDetalhe: bobinasDetalhe.length > 0 ? bobinasDetalhe : initialPalete?.bobinasMaeConsumidasDetalhe,
-      perdasAparas: perdasAparasObj || initialPalete?.perdasAparas,
+      perdasAparas: perdasAparasObj,
       totalEntradaBobinasMaeKg: totalEntradaMaeKg > 0 ? totalEntradaMaeKg : initialPalete?.totalEntradaBobinasMaeKg,
       rendimentoPercentual: rendimentoPercentual !== null ? rendimentoPercentual : initialPalete?.rendimentoPercentual,
       observacoes: observacoes.trim() || undefined,
@@ -927,7 +1000,7 @@ export function PaleteRomaneioModal({
   const persistPalete = async (paleteToSave: PaleteRomaneio, feedbackMsg?: string) => {
     // 1. Grava instantaneamente no localStorage para segurança máxima contra fechamento acidental
     try {
-      localStorage.setItem(`forpack_draft_palete_${paleteToSave.id}`, JSON.stringify(paleteToSave));
+      localStorage.setItem(getTenantStorageKey(`forpack_draft_palete_${paleteToSave.id}`), JSON.stringify(paleteToSave));
     } catch {}
 
     // 2. Fila sequencial caso o operador pese várias bobinas muito rapidamente
@@ -1216,7 +1289,7 @@ export function PaleteRomaneioModal({
       const palete = buildPaleteObject(itens, "ABERTO");
       await onSavePalete(palete, false);
       try {
-        localStorage.setItem(`forpack_draft_palete_${palete.id}`, JSON.stringify(palete));
+        localStorage.setItem(getTenantStorageKey(`forpack_draft_palete_${palete.id}`), JSON.stringify(palete));
       } catch {}
       onClose();
     } catch (err) {
@@ -1332,7 +1405,7 @@ export function PaleteRomaneioModal({
 
       // Limpa rascunho temporário do localStorage pois o palete foi oficialmente fechado
       try {
-        localStorage.removeItem(`forpack_draft_palete_${paleteFechado.id}`);
+        localStorage.removeItem(getTenantStorageKey(`forpack_draft_palete_${paleteFechado.id}`));
       } catch {}
 
       // Dispara a impressão do Romaneio Oficial Forpack
@@ -1376,7 +1449,7 @@ export function PaleteRomaneioModal({
         <div className="bg-slate-900 text-white px-5 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-3">
             <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 border ${
-              isExtrusao
+              isLoteSetor
                 ? "bg-amber-600/30 border-amber-500/40 text-amber-400"
                 : "bg-blue-600/30 border-blue-500/40 text-blue-400"
             }`}>
@@ -1385,9 +1458,17 @@ export function PaleteRomaneioModal({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <span className={`text-[11px] font-bold uppercase tracking-wider ${
-                  isExtrusao ? "text-amber-400" : "text-blue-400"
+                  isLoteSetor ? "text-amber-400" : "text-blue-400"
                 }`}>
-                  {selectedMachine.name} • {isExtrusao ? "EXTRUSÃO (BOBINAS SEMI-ACABADAS WIP)" : "PRODUTO ACABADO"}
+                  {selectedMachine.name} • {isExtrusao
+                    ? "EXTRUSÃO (BOBINAS SEMI-ACABADAS WIP)"
+                    : isLaminacao
+                    ? "LAMINAÇÃO (BOBINAS SEMI-ACABADAS)"
+                    : isImpressao
+                    ? "IMPRESSÃO (BOBINAS SEMI-ACABADAS)"
+                    : isCorteSolda
+                    ? "CORTE / SOLDA (PRODUTO ACABADO)"
+                    : "PRODUTO ACABADO"}
                 </span>
                 <span
                   className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
@@ -1396,7 +1477,7 @@ export function PaleteRomaneioModal({
                       : "bg-amber-500/20 text-amber-300 border border-amber-500/30"
                   }`}
                 >
-                  {status === "FECHADO" ? (isExtrusao ? "LOTE FECHADO" : "PALETE FECHADO") : "EM MONTAGEM"}
+                  {status === "FECHADO" ? (isLoteSetor ? "LOTE FECHADO" : "PALETE FECHADO") : "EM MONTAGEM"}
                 </span>
                 {selectedOrder && (
                   <span className="text-[10px] font-mono bg-slate-800 text-slate-300 px-2 py-0.5 rounded border border-slate-700 font-semibold">
@@ -1423,6 +1504,10 @@ export function PaleteRomaneioModal({
               <h2 className="text-lg font-bold text-white tracking-tight">
                 {isExtrusao
                   ? "Lote / Romaneio de Extrusão & Apontamento de Bobinas"
+                  : isLaminacao
+                  ? "Lote / Romaneio de Laminação & Apontamento de Bobinas"
+                  : isImpressao
+                  ? "Lote / Romaneio de Impressão & Apontamento de Bobinas"
                   : "Romaneio de Palete & Fechamento de Produção"}
               </h2>
             </div>
@@ -1747,7 +1832,7 @@ export function PaleteRomaneioModal({
                                       </span>
                                     )}
                                     <span className="font-bold text-xs text-slate-900 truncate">
-                                      {order.cliente || "Cliente Forpack"}
+                                      {order.cliente || `Cliente ${getActiveTenantBranding().nomeFantasia}`}
                                     </span>
                                     <span className="text-[10px] font-bold text-emerald-800 bg-emerald-100 border border-emerald-300 px-1.5 py-0.2 rounded ml-auto">
                                       {order.statusProducao || "EM PRODUÇÃO"}
@@ -1876,11 +1961,29 @@ export function PaleteRomaneioModal({
                   )}
                 </div>
 
-                {/* MÁQUINA */}
+                {/* MÁQUINA (FILTRADA E ORGANIZADA POR SETOR) */}
                 <div className="col-span-2 sm:col-span-2">
-                  <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wide block mb-1">
-                    {isExtrusao ? "Máquina (Extrusora)" : "Máquina (Rebobinadeira / Acabamento)"}
-                  </label>
+                  <div className="flex items-center justify-between gap-1 mb-1">
+                    <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wide block">
+                      Máquina ({activeMachineSectorLabel})
+                    </label>
+                    {machines.length > sectorFilteredMachines.length && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllMachineSectors((prev) => !prev)}
+                        className="text-[10px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                        title={
+                          showAllMachineSectors
+                            ? `Filtrar apenas máquinas de ${activeMachineSectorLabel}`
+                            : "Exibir máquinas de todos os setores organizadas por setor"
+                        }
+                      >
+                        {showAllMachineSectors
+                          ? `Só ${activeMachineSectorLabel} (${sectorFilteredMachines.length})`
+                          : `Todos os setores (${machines.length})`}
+                      </button>
+                    )}
+                  </div>
                   <select
                     value={selectedMachine.id}
                     onChange={(e) => {
@@ -1897,11 +2000,23 @@ export function PaleteRomaneioModal({
                     }}
                     className="w-full bg-white border border-slate-300 rounded-md px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:ring-2 focus:ring-blue-500"
                   >
-                    {machines.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name} ({m.setor})
-                      </option>
-                    ))}
+                    {showAllMachineSectors ? (
+                      machinesGroupedBySector.map((group) => (
+                        <optgroup key={group.sectorKey} label={`Setor: ${group.label}`}>
+                          {group.items.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {m.name} ({group.label})
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))
+                    ) : (
+                      sectorFilteredMachines.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({activeMachineSectorLabel})
+                        </option>
+                      ))
+                    )}
                     {!machines.some((m) => m.id === selectedMachine.id) && (
                       <option value={selectedMachine.id}>
                         {selectedMachine.name} ({selectedMachine.setor})
@@ -1928,9 +2043,29 @@ export function PaleteRomaneioModal({
                 </div>
 
                 <div className="col-span-1 sm:col-span-1">
-                  <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wide block mb-1">
-                    {isExtrusao ? "Tamanho da Bobina (Medidas)" : "Auxiliar de Produção"}
-                  </label>
+                  <div className="flex items-center justify-between gap-1 mb-1">
+                    <label className="text-[11px] font-bold text-slate-700 uppercase tracking-wide block">
+                      {isExtrusao ? "Tamanho da Bobina (Medidas)" : "Auxiliar de Produção"}
+                    </label>
+                    {isExtrusao &&
+                      selectedOrder?.fichaSetores?.extrusao?.larguraBobinaFinalMm &&
+                      Number(selectedOrder.fichaSetores.extrusao.larguraBobinaFinalMm) > 0 && (() => {
+                        const fichaMedida = getEffectiveOrderDimensions(selectedOrder, "EXTRUSÃO").medidaEtiqueta;
+                        if (!fichaMedida || medidasBobina.trim().toUpperCase() === fichaMedida.toUpperCase()) {
+                          return null;
+                        }
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setMedidasBobina(fichaMedida)}
+                            className="text-[10px] font-bold text-amber-700 hover:text-amber-900 underline cursor-pointer"
+                            title="Carregar medida pela Largura Bobina Final da ficha técnica de Extrusão"
+                          >
+                            Ficha: {fichaMedida}
+                          </button>
+                        );
+                      })()}
+                  </div>
                   {isExtrusao ? (
                     <input
                       type="text"
@@ -2149,6 +2284,78 @@ export function PaleteRomaneioModal({
                   </button>
                 </div>
               </div>
+
+              {/* APONTAMENTO DE PERDAS & APARAS NA EXTRUSÃO */}
+              {isExtrusao && (
+                <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 space-y-2.5">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
+                      <Scissors className="w-4 h-4 text-slate-700" />
+                      <span className="text-xs font-black uppercase text-slate-800">
+                        Apontamento de Perdas &amp; Aparas (kg)
+                      </span>
+                    </div>
+                    {totalPerdasKg > 0 && (
+                      <span className="text-xs font-mono font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">
+                        Total Perdas: {totalPerdasKg.toFixed(1)} kg
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                        Aparas de Refile
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={perdaRefileKg}
+                          onChange={(e) => setPerdaRefileKg(e.target.value)}
+                          placeholder="0.0"
+                          className="w-full text-center py-1.5 px-2 text-xs font-mono font-bold bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                        <span className="absolute right-2 top-2 text-[10px] text-slate-400 font-mono">kg</span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                        Acerto / Setup
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={perdaAcertoKg}
+                          onChange={(e) => setPerdaAcertoKg(e.target.value)}
+                          placeholder="0.0"
+                          className="w-full text-center py-1.5 px-2 text-xs font-mono font-bold bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                        <span className="absolute right-2 top-2 text-[10px] text-slate-400 font-mono">kg</span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-600 uppercase block mb-1">
+                        Defeitos / Sucata
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={perdaDefeitoKg}
+                          onChange={(e) => setPerdaDefeitoKg(e.target.value)}
+                          placeholder="0.0"
+                          className="w-full text-center py-1.5 px-2 text-xs font-mono font-bold bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500"
+                        />
+                        <span className="absolute right-2 top-2 text-[10px] text-slate-400 font-mono">kg</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* SEÇÃO DE BOBINAS MÃE / ENTRADA SEMIACABADAS (WIP) & BALANÇO DE MASSA */}
               {!isExtrusao && (
@@ -3153,7 +3360,7 @@ export function PaleteRomaneioModal({
                       if (targetId) {
                         await onDeletePalete(targetId);
                         try {
-                          localStorage.removeItem(`forpack_draft_palete_${targetId}`);
+                          localStorage.removeItem(getTenantStorageKey(`forpack_draft_palete_${targetId}`));
                         } catch {}
                       }
                       onClose();
@@ -3167,7 +3374,7 @@ export function PaleteRomaneioModal({
                 disabled={saving}
                 className="px-4 py-3 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-xl border border-rose-200 transition cursor-pointer"
               >
-                {isExtrusao ? "Excluir Lote" : "Excluir Palete"}
+                {isLoteSetor ? "Excluir Lote" : "Excluir Palete"}
               </button>
             )}
             <button
@@ -3176,7 +3383,7 @@ export function PaleteRomaneioModal({
               disabled={saving}
               className="px-5 py-3 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-xl text-xs font-bold shadow-xs transition cursor-pointer"
             >
-              {isExtrusao ? "Salvar Lote em Aberto" : "Salvar em Montagem"}
+              {isLoteSetor ? "Salvar Lote em Aberto" : "Salvar em Montagem"}
             </button>
           </div>
 
@@ -3210,13 +3417,21 @@ export function PaleteRomaneioModal({
                 onClick={handleCloseAndPrint}
                 disabled={saving || isClosingRef.current || itens.length === 0}
                 className={`px-7 py-3.5 active:scale-98 text-white rounded-xl text-sm font-black shadow-lg transition flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50 ${
-                  isExtrusao
+                  isLoteSetor
                     ? "bg-amber-600 hover:bg-amber-500 hover:shadow-amber-500/25"
                     : "bg-blue-600 hover:bg-blue-500 hover:shadow-blue-500/25"
                 }`}
               >
                 <Printer className="w-5 h-5" />
-                <span>{isExtrusao ? "Fechar Lote de Extrusão & Imprimir Romaneio" : "Fechar Palete & Imprimir Romaneio"}</span>
+                <span>
+                  {isExtrusao
+                    ? "Fechar Lote de Extrusão & Imprimir Romaneio"
+                    : isLaminacao
+                    ? "Fechar Lote de Laminação & Imprimir Romaneio"
+                    : isImpressao
+                    ? "Fechar Lote de Impressão & Imprimir Romaneio"
+                    : "Fechar Palete & Imprimir Romaneio"}
+                </span>
               </button>
             )}
           </div>
@@ -3488,16 +3703,20 @@ export function printOfficialRomaneio(palete: PaleteRomaneio) {
   <div class="sheet">
     <div class="header">
       <div class="logo-area">
-        <div class="logo-badge">FP</div>
+        ${
+          getActiveTenantBranding().logoDataUrl
+            ? `<img src="${getActiveTenantBranding().logoDataUrl}" alt="${getActiveTenantBranding().nomeFantasia}" style="width:34px;height:34px;object-fit:contain;border-radius:4px;" />`
+            : `<div class="logo-badge">${getActiveTenantBranding().sigla || "FP"}</div>`
+        }
         <div>
-          <div class="logo-text">Forpack</div>
-          <div style="font-size: 7.5px; font-weight: bold; color: #555;">INDÚSTRIA DE EMBALAGENS</div>
+          <div class="logo-text">${getActiveTenantBranding().marcaEtiqueta || getActiveTenantBranding().nomeFantasia}</div>
+          <div style="font-size: 7.5px; font-weight: bold; color: #555;">${getActiveTenantBranding().subtitulo || "INDÚSTRIA DE EMBALAGENS"}</div>
         </div>
       </div>
       <div class="company-info">
-        <div class="company-name">FORPACK INDUSTRIA DE EMBALAGENS LTDA</div>
-        <div>RODM ESTADUAL CE 060 KM 26 Nº S/N - GUAIÚBA - CE</div>
-        <div>CNPJ: 34.522.879/0001-53</div>
+        <div class="company-name">${getActiveTenantBranding().razaoSocial || getActiveTenantBranding().nomeFantasia}</div>
+        ${getActiveTenantBranding().endereco ? `<div>${getActiveTenantBranding().endereco}</div>` : ""}
+        ${getActiveTenantBranding().cnpj ? `<div>CNPJ: ${getActiveTenantBranding().cnpj}</div>` : ""}
       </div>
     </div>
 
@@ -3505,6 +3724,10 @@ export function printOfficialRomaneio(palete: PaleteRomaneio) {
       ${
         (palete.setor || "").toUpperCase().includes("EXTRUS")
           ? "ROMANEIO DE BOBINAS SEMI-ACABADAS · EXTRUSÃO"
+          : (palete.setor || "").toUpperCase().includes("LAMIN")
+          ? "ROMANEIO DE BOBINAS SEMI-ACABADAS · LAMINAÇÃO"
+          : (palete.setor || "").toUpperCase().includes("IMPRESS")
+          ? "ROMANEIO DE BOBINAS SEMI-ACABADAS · IMPRESSÃO"
           : isCorteSolda
           ? "ROMANEIO DE PALETE · CORTE E SOLDA (PRODUTO ACABADO)"
           : "ROMANEIO DE PALETE · PRODUTO ACABADO"
@@ -3513,7 +3736,7 @@ export function printOfficialRomaneio(palete: PaleteRomaneio) {
 
     <div class="info-grid">
       <div class="info-item">
-        <div>${(palete.setor || '').toUpperCase().includes('EXTRUS') ? 'LOTE / PALETE:' : 'PALETE:'} <strong>${palete.numeroPalete}</strong></div>
+        <div>${((palete.setor || '').toUpperCase().includes('EXTRUS') || (palete.setor || '').toUpperCase().includes('LAMIN') || (palete.setor || '').toUpperCase().includes('IMPRESS')) ? 'LOTE / PALETE:' : 'PALETE:'} <strong>${palete.numeroPalete}</strong></div>
         <div>CLIENTE: <strong>${palete.cliente}</strong></div>
         <div>PRODUTO: <strong>${palete.descricaoItem}</strong></div>
       </div>
@@ -3611,7 +3834,7 @@ export function printOfficialRomaneio(palete: PaleteRomaneio) {
 
     <div class="barcode-row">
       <span class="barcode-display">*${palete.numeroPalete}*</span>
-      <span>FORPACK GESTÃO INDUSTRIAL · EMISSÃO: ${new Date().toLocaleString("pt-BR")}</span>
+      <span>${getActiveTenantBranding().nomeFantasia} ${getActiveTenantBranding().subtitulo} · EMISSÃO: ${new Date().toLocaleString("pt-BR")}</span>
       <span>STATUS: ${palete.status}</span>
     </div>
   </div>

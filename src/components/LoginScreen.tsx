@@ -9,14 +9,19 @@ import {
   TrendingUp,
   Settings,
   CheckCircle2,
+  FlaskConical,
 } from "lucide-react";
 import { signInWithPassword, AuthSession } from "../services/authService";
+import { getActiveTenantBranding } from "../services/tenantService";
 
 export function LoginScreen({
   onLoginSuccess,
+  onEnterSandbox,
 }: {
   onLoginSuccess: (session: AuthSession) => void;
+  onEnterSandbox?: () => void;
 }) {
+  const brand = getActiveTenantBranding();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -49,7 +54,7 @@ export function LoginScreen({
         >
           <img
             src="/assets/forpack-extrusion-bg.jpg"
-            alt="Linha de extrusão e bobinamento de filme plástico FORPACK"
+            alt={`Linha de extrusão e bobinamento de filme plástico ${brand.nomeFantasia}`}
             referrerPolicy="no-referrer"
             onError={() => setBgLoaded(false)}
             className="h-full w-full object-cover object-left"
@@ -88,18 +93,29 @@ export function LoginScreen({
 
       {/* Conteúdo central */}
       <div className="relative z-10 w-full max-w-[660px] flex flex-col items-center">
-        {/* Identidade FORPACK */}
+        {/* Identidade White-Label */}
         <header className="flex items-center justify-center gap-4 sm:gap-5 mb-6 sm:mb-7">
-          <div className="w-14 h-14 sm:w-[66px] sm:h-[66px] rounded-2xl flex items-center justify-center text-white font-extrabold text-2xl sm:text-[28px] tracking-tight shadow-[0_12px_30px_rgba(0,95,255,0.45)] shrink-0 bg-[linear-gradient(145deg,#1685ff_0%,#0047e0_100%)]">
-            FP
-          </div>
+          {brand.logoDataUrl ? (
+            <div className="w-14 h-14 sm:w-[66px] sm:h-[66px] rounded-2xl flex items-center justify-center bg-white/10 border border-white/20 p-2 shrink-0 overflow-hidden">
+              <img src={brand.logoDataUrl} alt={brand.nomeFantasia} className="w-full h-full object-contain" />
+            </div>
+          ) : (
+            <div
+              className="w-14 h-14 sm:w-[66px] sm:h-[66px] rounded-2xl flex items-center justify-center text-white font-extrabold text-2xl sm:text-[28px] tracking-tight shadow-[0_12px_30px_rgba(0,95,255,0.45)] shrink-0"
+              style={{
+                background: `linear-gradient(145deg, ${brand.corPrimaria || "#1685ff"} 0%, #0047e0 100%)`,
+              }}
+            >
+              {brand.sigla || "FP"}
+            </div>
+          )}
           <span aria-hidden="true" className="w-[1.5px] h-11 sm:h-13 bg-white/75 rounded-full" />
           <div className="text-left">
             <strong className="block text-[26px] sm:text-[34px] font-extrabold text-white tracking-[0.02em] leading-none">
-              FORPACK
+              {brand.nomeFantasia}
             </strong>
             <small className="block text-[11px] sm:text-[13px] font-bold tracking-[0.26em] text-[#4ea3ff] mt-1.5">
-              GESTÃO INDUSTRIAL
+              {brand.subtitulo}
             </small>
           </div>
         </header>
@@ -179,7 +195,7 @@ export function LoginScreen({
                     setEmail(e.target.value);
                     if (errorMsg) setErrorMsg("");
                   }}
-                  placeholder="seu-email@forpack.com.br"
+                  placeholder="seu-email@empresa.com.br"
                   disabled={submitting}
                   className="w-full h-12 px-4 bg-white border border-slate-300 rounded-[11px] text-[15px] text-slate-900 placeholder:text-slate-400 outline-none focus:border-[#0a58f5] focus:ring-4 focus:ring-blue-100 transition"
                 />
@@ -233,15 +249,25 @@ export function LoginScreen({
               </button>
             </form>
 
-            {/* Rodapé interno do card com separador e cadeado */}
-            <div className="mt-6">
+            {/* Rodapé interno do card com separador e acesso Sandbox */}
+            <div className="mt-6 space-y-3">
+              {onEnterSandbox && (
+                <button
+                  type="button"
+                  onClick={onEnterSandbox}
+                  className="w-full py-2.5 px-4 rounded-[11px] border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  <FlaskConical size={15} className="text-blue-600" />
+                  <span>Entrar no Ambiente Demo (Sandbox Comercial)</span>
+                </button>
+              )}
               <div className="relative flex items-center justify-center">
                 <div className="w-full border-t border-slate-200" />
                 <span className="bg-white px-2.5 text-[#0f459e] relative">
                   <Lock size={14} />
                 </span>
               </div>
-              <p className="text-center text-xs text-slate-600 mt-1.5">
+              <p className="text-center text-xs text-slate-600">
                 Sessão mantida automaticamente no terminal até clicar em Sair.
               </p>
             </div>
