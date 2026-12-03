@@ -51,6 +51,7 @@ import {
 } from "./services/supabaseApi";
 import {
   ACCESS_STORAGE_KEY,
+  isDefaultAdminEmail,
   resolveUserPermissions,
 } from "./services/accessControl";
 import {
@@ -1354,7 +1355,7 @@ export default function App() {
               </>
             )}
           </p>
-          {activeOtherMemberships.length > 0 && (
+          {isDefaultAdminEmail(session.user.email) && activeOtherMemberships.length > 0 && (
             <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
               {activeOtherMemberships.map(m => (
                 <button
@@ -1445,20 +1446,23 @@ export default function App() {
             Operação <span>/</span> {active}
           </div>
           <div className="sync">
-            {!isSandboxMode() && tenantCtx.multiTenantDbActive && tenantCtx.memberships.length > 1 && (
-              <select
-                aria-label="Selecionar fábrica ativa"
-                value={tenantCtx.activeTenantId || ""}
-                onChange={e => handleSwitchActiveTenant(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-800 font-bold text-xs cursor-pointer"
-              >
-                {tenantCtx.memberships.map(m => (
-                  <option key={m.tenantId} value={m.tenantId}>
-                    {m.nomeFantasia} ({m.role})
-                  </option>
-                ))}
-              </select>
-            )}
+            {!isSandboxMode() &&
+              isDefaultAdminEmail(session.user.email) &&
+              tenantCtx.multiTenantDbActive &&
+              tenantCtx.memberships.length > 1 && (
+                <select
+                  aria-label="Selecionar fábrica ativa"
+                  value={tenantCtx.activeTenantId || ""}
+                  onChange={e => handleSwitchActiveTenant(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-800 font-bold text-xs cursor-pointer"
+                >
+                  {tenantCtx.memberships.map(m => (
+                    <option key={m.tenantId} value={m.tenantId}>
+                      {m.nomeFantasia} ({m.role})
+                    </option>
+                  ))}
+                </select>
+              )}
             <button className="secondary" onClick={refresh} disabled={loading}>
               <RotateCw size={13} className={loading ? "spin" : ""} style={{ marginRight: 6 }} />
               {loading ? "Sincronizando" : "Atualizar dados"}

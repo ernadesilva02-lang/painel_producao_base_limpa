@@ -165,7 +165,7 @@ BEGIN
     END IF;
   END IF;
 
-  -- Também garante vínculo para qualquer usuário já autenticado no auth.users sem registro explícito
+  -- Garante vínculo para usuários em auth.users que ainda não pertencem a nenhuma fábrica
   INSERT INTO public.tenant_members (tenant_id, user_id, email, nome, role, setor_permitido, ativo)
   SELECT
     v_anchor_id,
@@ -187,8 +187,26 @@ BEGIN
     TRUE
   FROM auth.users u
   WHERE u.email IS NOT NULL
+    AND NOT EXISTS (
+      SELECT 1
+      FROM public.tenant_members existing_tm
+      WHERE existing_tm.user_id = u.id
+         OR lower(existing_tm.email) = lower(u.email)
+    )
   ON CONFLICT (tenant_id, email) DO UPDATE
     SET user_id = COALESCE(public.tenant_members.user_id, EXCLUDED.user_id);
+
+  -- Remove vínculos cruzados acidentais de contas locais (@empresa.local) em outras empresas
+  DELETE FROM public.tenant_members tm
+  USING public.tenants t
+  WHERE tm.tenant_id = t.id
+    AND lower(tm.email) NOT IN ('ernadesilva02@gmail.com', 'ernades_s@hotmail.com')
+    AND tm.email LIKE '%@%.local'
+    AND lower(split_part(tm.email, '@', 2)) <> lower(t.slug || '.local')
+    AND EXISTS (
+      SELECT 1 FROM public.tenants t_own
+      WHERE lower(t_own.slug || '.local') = lower(split_part(tm.email, '@', 2))
+    );
 
   -- Vincula user_id para membros existentes
   UPDATE public.tenant_members tm

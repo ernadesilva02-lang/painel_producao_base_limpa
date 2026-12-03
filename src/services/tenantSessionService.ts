@@ -9,6 +9,7 @@ import {
   TenantMembership,
 } from "../types/saas";
 import { SUPABASE_URL, getAuthHeaders } from "./supabaseApi";
+import { isDefaultAdminEmail } from "./accessControl";
 import {
   applyTenantBranding,
   DEFAULT_TENANT_BRANDING,
@@ -243,12 +244,27 @@ export async function resolveTenantSession(
       });
     }
 
+    const isFounder = isDefaultAdminEmail(cleanEmail);
+    const domainPart = cleanEmail.includes("@") ? cleanEmail.split("@")[1] : "";
+    const domainMatched =
+      !isFounder && domainPart
+        ? memberships.find(
+            (m) =>
+              domainPart === `${m.slug}.local` ||
+              domainPart.startsWith(`${m.slug}.`)
+          )
+        : undefined;
+
     const savedId = getSavedTenantPreference(cleanEmail);
     const chosen =
+      domainMatched ||
       (savedId ? memberships.find((m) => m.tenantId === savedId) : undefined) ||
       memberships.find((m) => m.statusAssinatura === "ATIVO" || m.statusAssinatura === "TRIAL") ||
       memberships[0] ||
       null;
+
+    // Usuários operacionais de uma empresa (não fundadores) ficam restritos exclusivamente à própria fábrica
+    const exposedMemberships = isFounder ? memberships : chosen ? [chosen] : [];
 
     const subscriptionBlocked = Boolean(
       chosen && chosen.statusAssinatura !== "ATIVO" && chosen.statusAssinatura !== "TRIAL"
@@ -268,7 +284,7 @@ export async function resolveTenantSession(
     currentContext = {
       multiTenantDbActive: true,
       activeTenantId: chosen?.tenantId ?? null,
-      memberships,
+      memberships: exposedMemberships,
       activeMembership: chosen,
       subscriptionBlocked,
       subscriptionStatus: chosen?.statusAssinatura,
@@ -287,6 +303,7 @@ export async function resolveTenantSession(
 
 export function switchActiveTenant(tenantId: string): TenantMembership | null {
   if (!currentContext.multiTenantDbActive) return null;
+  if (!isDefaultAdminEmail(currentContext.resolvedForEmail)) return null;
   const target = currentContext.memberships.find((m) => m.tenantId === tenantId);
   if (!target) return null;
 

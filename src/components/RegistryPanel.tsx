@@ -190,7 +190,11 @@ export function RegistryPanel({
       });
   }, [accessProfiles, query]);
 
-  const suggestedSectorAccounts = useMemo(() => getSuggestedSectorAccounts(), []);
+  const activeTenantSlug = getActiveTenantBranding().slug;
+  const suggestedSectorAccounts = useMemo(
+    () => getSuggestedSectorAccounts(activeTenantSlug),
+    [activeTenantSlug]
+  );
 
   const missingSuggestedCount = useMemo(() => {
     const existing = new Set(accessProfiles.map(p => normalizeEmail(p.email)));
