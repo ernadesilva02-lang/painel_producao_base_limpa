@@ -16,6 +16,7 @@ import {
   StatusBobina,
   MovimentacaoEstoque,
   PaleteRomaneio,
+  ProdutoAcabadoLote,
   UserAccessProfile,
   ClosureSnapshot,
 } from "../types/forpack";
@@ -1395,24 +1396,82 @@ export async function deleteBobinaWIP(id: string): Promise<void> {
 // MOVIMENTAÇÕES DE ESTOQUE (RASTREABILIDADE AUDITÁVEL)
 // ============================================================================
 
-export async function loadMovimentacoesEstoque(limit: number = 100): Promise<MovimentacaoEstoque[]> {
+export async function loadMovimentacoesEstoque(limit: number = 150): Promise<MovimentacaoEstoque[]> {
   const sb = getSandboxDatabase();
   if (sb) return sb.movimentacoes.slice(0, limit);
+
+  let relRows: MovimentacaoEstoque[] = [];
   try {
     const res = await rest(`estoque_movimentacoes?select=*${tenantFilter()}&order=created_at.desc&limit=${limit}`);
-    if (!res.ok) throw await failure(res, "Não foi possível carregar as movimentações de estoque.");
-    return await rows<MovimentacaoEstoque>(res);
+    if (res.ok) {
+      relRows = await rows<MovimentacaoEstoque>(res);
+    } else if (res.status !== 404) {
+      throw await failure(res, "Não foi possível carregar as movimentações de estoque.");
+    }
   } catch (err) {
     reportApiError("loadMovimentacoesEstoque", err);
-    return [];
   }
+
+  let fallbackRows: MovimentacaoEstoque[] = [];
+  try {
+    const storageRows = await loadRows({ prefix: "mov_acabado:" });
+    fallbackRows = storageRows
+      .map((r) => {
+        try {
+          return JSON.parse(r.value) as MovimentacaoEstoque;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is MovimentacaoEstoque => Boolean(x));
+  } catch {
+    /* ignore */
+  }
+
+  const byId = new Map<string, MovimentacaoEstoque>();
+  for (const r of relRows) byId.set(r.id, r);
+  for (const f of fallbackRows) {
+    const existing = byId.get(f.id);
+    if (existing) {
+      byId.set(f.id, { ...f, ...existing });
+    } else {
+      byId.set(f.id, f);
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
+    .slice(0, limit);
+}
+
+function generateUuidV4(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+function isMissingSchemaObjectError(status: number, detailText: string): boolean {
+  if (status === 404) return true;
+  return (
+    detailText.includes("PGRST205") ||
+    detailText.includes("PGRST204") ||
+    detailText.includes("42P01") ||
+    detailText.includes("42703") ||
+    detailText.includes("does not exist") ||
+    detailText.includes("Could not find")
+  );
 }
 
 export async function saveMovimentacaoEstoque(mov: Partial<MovimentacaoEstoque>): Promise<MovimentacaoEstoque> {
   const sb = getSandboxDatabase();
   if (sb) {
     const created: MovimentacaoEstoque = {
-      id: `mov-${Date.now().toString(36)}`,
+      id: `mov-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
       tipo_movimento: mov.tipo_movimento || "CONSUMO_PRODUCAO",
       tipo_item: mov.tipo_item || "INSUMO",
       item_id: mov.item_id || null,
@@ -1424,31 +1483,287 @@ export async function saveMovimentacaoEstoque(mov: Partial<MovimentacaoEstoque>)
       custo_unitario: Number(mov.custo_unitario) || 0,
       documento_referencia: mov.documento_referencia || null,
       observacao: mov.observacao || null,
+      cliente_destino: mov.cliente_destino || null,
+      numero_nf: mov.numero_nf || null,
+      transportadora: mov.transportadora || null,
+      volumes_movimentados: mov.volumes_movimentados ?? null,
+      unidades_movimentadas: mov.unidades_movimentadas ?? null,
+      responsavel: mov.responsavel || null,
+      lote_acabado_id: mov.lote_acabado_id || null,
       created_at: new Date().toISOString(),
     };
     sb.movimentacoes.unshift(created);
     return created;
   }
-  const res = await rest("estoque_movimentacoes?select=*", {
+
+  const corePayload = withTenantPayload({
+    tipo_movimento: mov.tipo_movimento,
+    tipo_item: mov.tipo_item || "INSUMO",
+    item_id: mov.item_id || null,
+    op_id: mov.op_id || null,
+    setor: mov.setor || null,
+    quantidade: Number(mov.quantidade) || 0,
+    custo_unitario: Number(mov.custo_unitario) || 0,
+    documento_referencia: mov.documento_referencia || null,
+    observacao: mov.observacao || null,
+  });
+
+  const hasExtended = Boolean(
+    mov.cliente_destino ||
+      mov.numero_nf ||
+      mov.transportadora ||
+      mov.volumes_movimentados !== undefined ||
+      mov.unidades_movimentadas !== undefined ||
+      mov.responsavel ||
+      mov.lote_acabado_id ||
+      mov.item_nome
+  );
+
+  const extendedPayload = hasExtended
+    ? {
+        ...corePayload,
+        ...(mov.item_nome ? { item_nome: mov.item_nome } : {}),
+        ...(mov.cliente_destino ? { cliente_destino: mov.cliente_destino } : {}),
+        ...(mov.numero_nf ? { numero_nf: mov.numero_nf } : {}),
+        ...(mov.transportadora ? { transportadora: mov.transportadora } : {}),
+        ...(mov.volumes_movimentados !== undefined ? { volumes_movimentados: mov.volumes_movimentados } : {}),
+        ...(mov.unidades_movimentadas !== undefined ? { unidades_movimentadas: mov.unidades_movimentadas } : {}),
+        ...(mov.responsavel ? { responsavel: mov.responsavel } : {}),
+        ...(mov.lote_acabado_id ? { lote_acabado_id: mov.lote_acabado_id } : {}),
+      }
+    : corePayload;
+
+  let res = await rest("estoque_movimentacoes?select=*", {
     method: "POST",
-    body: withTenantPayload({
-      tipo_movimento: mov.tipo_movimento,
-      tipo_item: mov.tipo_item || "INSUMO",
-      item_id: mov.item_id || null,
-      op_id: mov.op_id || null,
-      setor: mov.setor || null,
-      quantidade: Number(mov.quantidade) || 0,
-      custo_unitario: Number(mov.custo_unitario) || 0,
-      documento_referencia: mov.documento_referencia || null,
-      observacao: mov.observacao || null,
-    }),
+    body: extendedPayload,
     prefer: "return=representation",
   });
-  if (!res.ok) throw await failure(res, "Erro ao salvar movimentação de estoque.");
+
+  if (!res.ok) {
+    const errText = await res.clone().text().catch(() => "");
+    // Fallback 1: tabela existe mas ainda sem as colunas novas de expedição -> grava colunas core + espelho rico em app_storage se for acabado
+    if (res.status === 400 && hasExtended && isMissingSchemaObjectError(res.status, errText)) {
+      res = await rest("estoque_movimentacoes?select=*", {
+        method: "POST",
+        body: corePayload,
+        prefer: "return=representation",
+      });
+      if (res.ok) {
+        const result = await rows<MovimentacaoEstoque>(res);
+        const saved = result[0];
+        if (saved && mov.tipo_item === "ACABADO") {
+          const enriched: MovimentacaoEstoque = {
+            ...saved,
+            item_nome: mov.item_nome || null,
+            cliente_destino: mov.cliente_destino || null,
+            numero_nf: mov.numero_nf || null,
+            transportadora: mov.transportadora || null,
+            volumes_movimentados: mov.volumes_movimentados ?? null,
+            unidades_movimentadas: mov.unidades_movimentadas ?? null,
+            responsavel: mov.responsavel || null,
+            lote_acabado_id: mov.lote_acabado_id || null,
+          };
+          void writeStorage(`mov_acabado:${saved.id}`, enriched, undefined, "Falha ao gravar metadados de expedição.").catch(() => {});
+          return enriched;
+        }
+        if (saved) return saved;
+      }
+    }
+
+    // Fallback 2: tabela estoque_movimentacoes ainda não criada (404)
+    if (isMissingSchemaObjectError(res.status, errText)) {
+      const localId = generateUuidV4();
+      const fallbackRecord: MovimentacaoEstoque = {
+        id: localId,
+        tipo_movimento: mov.tipo_movimento || "ENTRADA_ACABADO",
+        tipo_item: mov.tipo_item || "ACABADO",
+        item_id: mov.item_id || null,
+        item_nome: mov.item_nome || null,
+        op_id: mov.op_id || null,
+        setor: mov.setor || null,
+        quantidade: Number(mov.quantidade) || 0,
+        unidade: mov.unidade || "KG",
+        custo_unitario: Number(mov.custo_unitario) || 0,
+        documento_referencia: mov.documento_referencia || null,
+        observacao: mov.observacao || null,
+        cliente_destino: mov.cliente_destino || null,
+        numero_nf: mov.numero_nf || null,
+        transportadora: mov.transportadora || null,
+        volumes_movimentados: mov.volumes_movimentados ?? null,
+        unidades_movimentadas: mov.unidades_movimentadas ?? null,
+        responsavel: mov.responsavel || null,
+        lote_acabado_id: mov.lote_acabado_id || null,
+        created_at: new Date().toISOString(),
+      };
+      await writeStorage(`mov_acabado:${localId}`, fallbackRecord, undefined, "Erro ao salvar movimentação de estoque.");
+      return fallbackRecord;
+    }
+
+    throw await failure(res, "Erro ao salvar movimentação de estoque.");
+  }
 
   const result = await rows<MovimentacaoEstoque>(res);
   if (!result[0]) throw new ApiError("A movimentação não foi confirmada pelo banco.", 500);
   return result[0];
+}
+
+// ============================================================================
+// ESTOQUE DE PRODUTOS ACABADOS & EXPEDIÇÃO
+// ============================================================================
+
+export async function loadProdutosAcabados(filters?: {
+  status?: string;
+  op_id?: string;
+  cliente?: string;
+}): Promise<ProdutoAcabadoLote[]> {
+  const applyFilters = (list: ProdutoAcabadoLote[]): ProdutoAcabadoLote[] =>
+    list
+      .filter((item) => {
+        if (filters?.status && item.status !== filters.status) return false;
+        if (filters?.op_id && item.op_id !== filters.op_id && item.numero_op !== filters.op_id) return false;
+        if (filters?.cliente && !item.cliente.toUpperCase().includes(filters.cliente.toUpperCase())) return false;
+        return true;
+      })
+      .sort((a, b) => (b.created_at || b.data_entrada || "").localeCompare(a.created_at || a.data_entrada || ""));
+
+  const sb = getSandboxDatabase();
+  if (sb) {
+    return applyFilters(sb.acabados);
+  }
+
+  try {
+    const res = await rest(`estoque_acabados?select=*${tenantFilter()}&order=created_at.desc`);
+    if (res.ok) {
+      const relational = await rows<ProdutoAcabadoLote>(res);
+      return applyFilters(relational);
+    }
+    const errText = await res.clone().text().catch(() => "");
+    if (!isMissingSchemaObjectError(res.status, errText)) {
+      throw await failure(res, "Não foi possível carregar o estoque de produtos acabados.");
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status !== 404 && !isMissingSchemaObjectError(err.status, err.detalhe || "")) {
+      reportApiError("loadProdutosAcabados", err);
+    }
+  }
+
+  // Fallback transparente em app_storage (prefixo acabado:) antes da execução do SQL atualizado
+  try {
+    const storageRows = await loadRows({ prefix: "acabado:" });
+    const parsed = storageRows
+      .map((r) => {
+        try {
+          return JSON.parse(r.value) as ProdutoAcabadoLote;
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is ProdutoAcabadoLote => Boolean(x));
+    return applyFilters(parsed);
+  } catch (err) {
+    reportApiError("loadProdutosAcabados:fallback", err);
+    return [];
+  }
+}
+
+export async function saveProdutoAcabado(
+  lote: Partial<ProdutoAcabadoLote> & { id?: string }
+): Promise<ProdutoAcabadoLote> {
+  const now = new Date().toISOString();
+  const id = lote.id || generateUuidV4();
+  const payloadObj: ProdutoAcabadoLote = {
+    id,
+    codigo_lote: lote.codigo_lote || `PA-${id.slice(0, 6).toUpperCase()}`,
+    op_id: lote.op_id ?? null,
+    numero_op: lote.numero_op ?? null,
+    numero_pedido: lote.numero_pedido ?? null,
+    palete_id: lote.palete_id ?? null,
+    numero_palete: lote.numero_palete ?? null,
+    cliente: (lote.cliente || "CLIENTE NÃO INFORMADO").trim(),
+    descricao_item: (lote.descricao_item || "PRODUTO ACABADO").trim(),
+    material: lote.material ?? null,
+    categoria_produto: lote.categoria_produto ?? null,
+    medidas: lote.medidas ?? null,
+    origem: lote.origem || "MANUAL",
+    setor_origem: lote.setor_origem ?? null,
+    numero_laudo: lote.numero_laudo ?? null,
+    status_qualidade: lote.status_qualidade || "PENDENTE",
+    peso_inicial_kg: Math.max(0, Number(lote.peso_inicial_kg) || 0),
+    peso_disponivel_kg: Math.max(0, Number(lote.peso_disponivel_kg) || 0),
+    volumes_iniciais: Math.max(0, Math.round(Number(lote.volumes_iniciais) || 0)),
+    volumes_disponiveis: Math.max(0, Math.round(Number(lote.volumes_disponiveis) || 0)),
+    unidades_iniciais: lote.unidades_iniciais != null ? Math.max(0, Math.round(Number(lote.unidades_iniciais))) : null,
+    unidades_disponiveis:
+      lote.unidades_disponiveis != null ? Math.max(0, Math.round(Number(lote.unidades_disponiveis))) : null,
+    localizacao: lote.localizacao ?? null,
+    status: lote.status || "DISPONIVEL",
+    reservado_para_cliente: lote.reservado_para_cliente ?? null,
+    data_entrada: lote.data_entrada || now.slice(0, 10),
+    observacoes: lote.observacoes ?? null,
+    created_at: lote.created_at || now,
+    updated_at: now,
+  };
+
+  const sb = getSandboxDatabase();
+  if (sb) {
+    const idx = sb.acabados.findIndex((a) => a.id === id);
+    if (idx >= 0) {
+      sb.acabados[idx] = payloadObj;
+    } else {
+      sb.acabados.unshift(payloadObj);
+    }
+    return payloadObj;
+  }
+
+  try {
+    const res = await rest("estoque_acabados?on_conflict=id&select=*", {
+      method: "POST",
+      body: withTenantPayload(payloadObj as unknown as Record<string, unknown>),
+      prefer: "resolution=merge-duplicates,return=representation",
+    });
+
+    if (res.ok) {
+      const saved = await rows<ProdutoAcabadoLote>(res);
+      if (saved[0]) return saved[0];
+    } else {
+      const errText = await res.clone().text().catch(() => "");
+      if (!isMissingSchemaObjectError(res.status, errText)) {
+        throw await failure(res, "Não foi possível salvar o lote de produto acabado.");
+      }
+    }
+  } catch (err) {
+    if (err instanceof ApiError && !isMissingSchemaObjectError(err.status, err.detalhe || "")) {
+      throw err;
+    }
+  }
+
+  await writeStorage(`acabado:${id}`, payloadObj, undefined, "Não foi possível salvar o lote de produto acabado.");
+  return payloadObj;
+}
+
+export async function deleteProdutoAcabado(id: string): Promise<void> {
+  const sb = getSandboxDatabase();
+  if (sb) {
+    sb.acabados = sb.acabados.filter((a) => a.id !== id);
+    return;
+  }
+
+  try {
+    const res = await rest(`estoque_acabados?id=eq.${encodeURIComponent(id)}${tenantFilter()}`, {
+      method: "DELETE",
+    });
+    if (res.ok) return;
+    const errText = await res.clone().text().catch(() => "");
+    if (!isMissingSchemaObjectError(res.status, errText)) {
+      throw await failure(res, "Não foi possível excluir o lote de produto acabado.");
+    }
+  } catch (err) {
+    if (err instanceof ApiError && !isMissingSchemaObjectError(err.status, err.detalhe || "")) {
+      throw err;
+    }
+  }
+
+  await deleteStorage(`acabado:${id}`, "Não foi possível excluir o lote de produto acabado.");
 }
 
 // ============================================================================

@@ -50,13 +50,31 @@ CREATE TABLE IF NOT EXISTS public.tenant_members (
   user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
   email TEXT NOT NULL,
   nome TEXT,
-  role TEXT NOT NULL CHECK (role IN ('ADMIN', 'PCP', 'SETOR')),
+  role TEXT NOT NULL CHECK (role IN ('ADMIN', 'PCP', 'EXPEDICAO', 'SETOR')),
   setor_permitido TEXT,
   ativo BOOLEAN NOT NULL DEFAULT TRUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (tenant_id, email)
 );
+
+-- Atualiza constraint de role em instalações anteriores para incluir EXPEDICAO
+DO $$
+DECLARE
+  v_chk_name TEXT;
+BEGIN
+  SELECT conname INTO v_chk_name
+  FROM pg_constraint
+  WHERE conrelid = 'public.tenant_members'::regclass
+    AND contype = 'c'
+    AND pg_get_constraintdef(oid) LIKE '%role%'
+  LIMIT 1;
+  IF v_chk_name IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE public.tenant_members DROP CONSTRAINT %I', v_chk_name);
+  END IF;
+  ALTER TABLE public.tenant_members
+    ADD CONSTRAINT tenant_members_role_check CHECK (role IN ('ADMIN', 'PCP', 'EXPEDICAO', 'SETOR'));
+END $$;
 
 CREATE TABLE IF NOT EXISTS public.tenant_subscriptions (
   tenant_id UUID PRIMARY KEY REFERENCES public.tenants(id) ON DELETE CASCADE,
@@ -145,7 +163,7 @@ BEGIN
       LOOP
         v_email := lower(trim(coalesce(v_item->>'email', '')));
         v_role := upper(trim(coalesce(v_item->>'role', 'SETOR')));
-        IF v_role NOT IN ('ADMIN', 'PCP', 'SETOR') THEN
+        IF v_role NOT IN ('ADMIN', 'PCP', 'EXPEDICAO', 'SETOR') THEN
           v_role := 'SETOR';
         END IF;
 
@@ -174,6 +192,7 @@ BEGIN
     coalesce(u.raw_user_meta_data->>'name', split_part(u.email, '@', 1)),
     CASE
       WHEN lower(split_part(u.email, '@', 1)) LIKE 'pcp%' THEN 'PCP'
+      WHEN lower(split_part(u.email, '@', 1)) LIKE 'exped%' THEN 'EXPEDICAO'
       ELSE 'SETOR'
     END,
     CASE
@@ -373,15 +392,60 @@ BEGIN
     CREATE INDEX IF NOT EXISTS idx_wip_tenant_status ON public.estoque_semiacabados (tenant_id, status, op_id);
   END IF;
 
-  -- estoque_movimentacoes
+  -- estoque_movimentacoes (inclui colunas de expedição de produto acabado com NF-e)
   IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'estoque_movimentacoes') THEN
     ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS tenant_id UUID REFERENCES public.tenants(id);
     UPDATE public.estoque_movimentacoes SET tenant_id = v_anchor_id WHERE tenant_id IS NULL;
     ALTER TABLE public.estoque_movimentacoes ALTER COLUMN tenant_id SET NOT NULL;
     ALTER TABLE public.estoque_movimentacoes ALTER COLUMN tenant_id SET DEFAULT public.default_current_tenant_id();
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS item_nome TEXT;
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS cliente_destino TEXT;
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS numero_nf TEXT;
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS transportadora TEXT;
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS volumes_movimentados INTEGER;
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS unidades_movimentadas INTEGER;
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS responsavel TEXT;
+    ALTER TABLE public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS lote_acabado_id UUID;
     CREATE INDEX IF NOT EXISTS idx_mov_tenant_date ON public.estoque_movimentacoes (tenant_id, created_at DESC);
   END IF;
 END $$;
+
+-- 4B. TABELA MULTI-TENANT DE ESTOQUE DE PRODUTOS ACABADOS & EXPEDIÇÃO
+CREATE TABLE IF NOT EXISTS public.estoque_acabados (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  codigo_lote TEXT NOT NULL,
+  op_id TEXT,
+  numero_op TEXT,
+  numero_pedido TEXT,
+  palete_id TEXT,
+  numero_palete TEXT,
+  cliente TEXT NOT NULL,
+  descricao_item TEXT NOT NULL,
+  material TEXT,
+  categoria_produto TEXT,
+  medidas TEXT,
+  origem TEXT NOT NULL DEFAULT 'MANUAL',
+  setor_origem TEXT,
+  numero_laudo TEXT,
+  status_qualidade TEXT NOT NULL DEFAULT 'PENDENTE',
+  peso_inicial_kg NUMERIC(12,2) NOT NULL DEFAULT 0,
+  peso_disponivel_kg NUMERIC(12,2) NOT NULL DEFAULT 0,
+  volumes_iniciais INTEGER NOT NULL DEFAULT 1,
+  volumes_disponiveis INTEGER NOT NULL DEFAULT 1,
+  unidades_iniciais INTEGER,
+  unidades_disponiveis INTEGER,
+  localizacao TEXT,
+  status TEXT NOT NULL DEFAULT 'DISPONIVEL',
+  reservado_para_cliente TEXT,
+  data_entrada DATE NOT NULL DEFAULT CURRENT_DATE,
+  observacoes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_acabados_tenant_status ON public.estoque_acabados (tenant_id, status, op_id);
+CREATE INDEX IF NOT EXISTS idx_acabados_tenant_lote ON public.estoque_acabados (tenant_id, codigo_lote);
 
 -- 5. ATIVAR ROW-LEVEL SECURITY (RLS) ESTRITO POR FÁBRICA
 -- Remove políticas legadas permissivas (USING true) para impedir vazamento entre fábricas ou para anônimos
@@ -396,7 +460,7 @@ BEGIN
       AND tablename IN (
         'app_storage', 'maquinas', 'insumos', 'custos_setor_config',
         'pedidos_op', 'apontamentos_producao', 'estoque_semiacabados',
-        'estoque_movimentacoes', 'cadastros_apoio'
+        'estoque_movimentacoes', 'estoque_acabados', 'cadastros_apoio'
       )
       AND policyname NOT LIKE 'rls_%'
   LOOP
@@ -414,6 +478,7 @@ ALTER TABLE public.custos_setor_config ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.pedidos_op ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.estoque_semiacabados ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.estoque_movimentacoes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.estoque_acabados ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS rls_tenant_read ON public.tenants;
 CREATE POLICY rls_tenant_read ON public.tenants
@@ -515,6 +580,12 @@ CREATE POLICY rls_wip_tenant ON public.estoque_semiacabados
 
 DROP POLICY IF EXISTS rls_mov_tenant ON public.estoque_movimentacoes;
 CREATE POLICY rls_mov_tenant ON public.estoque_movimentacoes
+  FOR ALL TO authenticated
+  USING (tenant_id IN (SELECT public.current_tenant_ids()))
+  WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+
+DROP POLICY IF EXISTS rls_acabados_tenant ON public.estoque_acabados;
+CREATE POLICY rls_acabados_tenant ON public.estoque_acabados
   FOR ALL TO authenticated
   USING (tenant_id IN (SELECT public.current_tenant_ids()))
   WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));

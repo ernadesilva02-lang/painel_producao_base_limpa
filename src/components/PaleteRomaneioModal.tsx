@@ -65,6 +65,7 @@ import {
 } from "./EtiquetaBobinaZebra";
 import { getActiveTenantBranding, getTenantStorageKey } from "../services/tenantService";
 import { getEffectiveOrderDimensions } from "../services/opTechnicalSheetService";
+import { isFinalSectorPalete, registrarEntradaPaleteAcabado } from "../services/finishedGoodsService";
 
 // Metadados visuais por setor fabril
 const SECTOR_CONFIG: Record<
@@ -1400,6 +1401,16 @@ export function PaleteRomaneioModal({
               console.warn("Aviso ao sincronizar bobina individual ao fechar lote:", syncErr);
             }
           }
+        }
+      }
+
+      if (isFinalSectorPalete(paleteFechado, selectedOrder)) {
+        try {
+          await registrarEntradaPaleteAcabado(paleteFechado, selectedOrder, {
+            responsavel: operador.trim() || "Operador",
+          });
+        } catch (acErr) {
+          console.warn("Aviso ao registrar palete no Estoque de Produtos Acabados:", acErr);
         }
       }
 

@@ -17,6 +17,7 @@ import {
   saveMovimentacaoEstoque,
   syncOrderClosureRelational,
 } from "./supabaseApi";
+import { conciliarOpFechamentoAcabado } from "./finishedGoodsService";
 
 export interface TechnicalClosureInput {
   order: Order;
@@ -48,6 +49,8 @@ export interface TechnicalClosureInput {
   sobraEspessuraMicras?: number;
   // Laudo Técnico e Qualidade
   laudoTecnico: LaudoTecnico;
+  // Conciliação com Estoque de Produtos Acabados
+  registrarEstoqueAcabado?: boolean;
   updatedAtSource?: string;
 }
 
@@ -257,6 +260,19 @@ export async function executeTechnicalClosure(input: TechnicalClosureInput): Pro
     } catch (errSobra) {
       console.error("Erro ao registrar sobra de bobina:", errSobra);
     }
+  }
+
+  // 7. Conciliação automática com Estoque de Produtos Acabados (carimba Laudo nos paletes + lança saldo complementar)
+  try {
+    await conciliarOpFechamentoAcabado({
+      order: updatedOrder,
+      pesoFinal: input.pesoFinal,
+      laudoTecnico,
+      responsavel: snapshot.responsavel,
+      registrarSaldoComplementar: input.registrarEstoqueAcabado !== false,
+    });
+  } catch (errAcabado) {
+    console.warn("Aviso ao conciliar OP com estoque de produtos acabados:", errAcabado);
   }
 
   return {

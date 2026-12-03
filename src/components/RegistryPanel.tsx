@@ -176,7 +176,7 @@ export function RegistryPanel({
     const q = query.trim().toLocaleLowerCase("pt-BR");
     return [...accessProfiles]
       .sort((a, b) => {
-        const order = { ADMIN: 0, PCP: 1, SETOR: 2 };
+        const order: Record<string, number> = { ADMIN: 0, PCP: 1, EXPEDICAO: 2, SETOR: 3 };
         return (order[a.role] ?? 9) - (order[b.role] ?? 9) || a.email.localeCompare(b.email, "pt-BR");
       })
       .filter(p => {
@@ -565,7 +565,7 @@ export function RegistryPanel({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-blue-200 hover:border-blue-400 text-blue-700 font-bold text-xs shadow-2xs transition cursor-pointer whitespace-nowrap"
                 >
                   <Sparkles size={13} />
-                  <span>Pré-cadastrar 5 setores + PCP</span>
+                  <span>Pré-cadastrar setores, PCP e Expedição</span>
                 </button>
               )}
             </div>
@@ -617,6 +617,7 @@ export function RegistryPanel({
                     className="h-10 px-3 bg-white border border-slate-300 rounded-lg text-[13.5px] text-slate-900 font-semibold outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-100 transition cursor-pointer"
                   >
                     <option value="SETOR">Terminal de Setor</option>
+                    <option value="EXPEDICAO">Expedição / Estoque</option>
                     <option value="PCP">PCP / Planejamento</option>
                     <option value="ADMIN">Administrador</option>
                   </select>
@@ -689,6 +690,7 @@ export function RegistryPanel({
                           className="h-9 px-2 bg-white border border-blue-400 rounded-md text-[13px] font-bold text-slate-900 outline-none cursor-pointer"
                         >
                           <option value="SETOR">Terminal de Setor</option>
+                          <option value="EXPEDICAO">Expedição / Estoque</option>
                           <option value="PCP">PCP / Planejamento</option>
                           <option value="ADMIN">Administrador</option>
                         </select>
@@ -753,6 +755,8 @@ export function RegistryPanel({
                                   }
                                 : profile.role === "ADMIN"
                                 ? { backgroundColor: "#eff6ff", color: "#1d4ed8", borderColor: "#bfdbfe" }
+                                : profile.role === "EXPEDICAO"
+                                ? { backgroundColor: "#ecfdf5", color: "#047857", borderColor: "#a7f3d0" }
                                 : { backgroundColor: "#f8fafc", color: "#334155", borderColor: "#cbd5e1" }
                             }
                           >
@@ -808,7 +812,7 @@ export function RegistryPanel({
 
             <footer className="panel-foot">
               <span>{filteredAccessProfiles.length} acesso(s) exibido(s)</span>
-              <span>Admins: acesso total · PCP: operação sem custos · Setor: terminal restrito</span>
+              <span>Admins: acesso total · PCP: operação sem custos · Expedição: estoque acabado · Setor: terminal restrito</span>
             </footer>
           </>
         ) : kind === "maquinas" ? (

@@ -233,7 +233,7 @@ export type RegistryKind = "operadores" | "clientes" | "produtos" | "materiais" 
 
 export type RegistryData = Record<RegistryKind, string[]>;
 
-export type UserRole = "ADMIN" | "PCP" | "SETOR";
+export type UserRole = "ADMIN" | "PCP" | "EXPEDICAO" | "SETOR";
 
 export type UserAccessProfile = {
   email: string;
@@ -331,12 +331,16 @@ export type TipoMovimentoEstoque =
   | "CONSUMO_WIP"
   | "TRANSFERENCIA_WIP"
   | "AJUSTE_INVENTARIO"
-  | "RETORNO_APARA";
+  | "RETORNO_APARA"
+  | "ENTRADA_ACABADO"
+  | "RESERVA_ACABADO"
+  | "EXPEDICAO_NF"
+  | "ESTORNO_ACABADO";
 
 export type MovimentacaoEstoque = {
   id: string;
   tipo_movimento: TipoMovimentoEstoque;
-  tipo_item: "INSUMO" | "SEMIACABADO";
+  tipo_item: "INSUMO" | "SEMIACABADO" | "ACABADO";
   item_id?: string | null;
   item_nome?: string | null;
   op_id?: string | null;
@@ -346,7 +350,61 @@ export type MovimentacaoEstoque = {
   custo_unitario?: number | null;
   documento_referencia?: string | null;
   observacao?: string | null;
+  cliente_destino?: string | null;
+  numero_nf?: string | null;
+  transportadora?: string | null;
+  volumes_movimentados?: number | null;
+  unidades_movimentadas?: number | null;
+  responsavel?: string | null;
+  lote_acabado_id?: string | null;
   created_at?: string;
+};
+
+export type OrigemProdutoAcabado = "PALETE_FINAL" | "FECHAMENTO_OP" | "MANUAL";
+
+export type StatusQualidadeAcabado =
+  | "LIBERADO"
+  | "LIBERADO_COM_RESSALVA"
+  | "REPROVADO"
+  | "PENDENTE";
+
+export type StatusProdutoAcabado =
+  | "DISPONIVEL"
+  | "RESERVADO"
+  | "PARCIAL"
+  | "AGUARDANDO_LIBERACAO"
+  | "EXPEDIDO";
+
+export type ProdutoAcabadoLote = {
+  id: string;
+  codigo_lote: string;
+  op_id?: string | null;
+  numero_op?: string | null;
+  numero_pedido?: string | null;
+  palete_id?: string | null;
+  numero_palete?: string | null;
+  cliente: string;
+  descricao_item: string;
+  material?: string | null;
+  categoria_produto?: ProductCategory | null;
+  medidas?: string | null;
+  origem: OrigemProdutoAcabado;
+  setor_origem?: string | null;
+  numero_laudo?: string | null;
+  status_qualidade: StatusQualidadeAcabado;
+  peso_inicial_kg: number;
+  peso_disponivel_kg: number;
+  volumes_iniciais: number;
+  volumes_disponiveis: number;
+  unidades_iniciais?: number | null;
+  unidades_disponiveis?: number | null;
+  localizacao?: string | null;
+  status: StatusProdutoAcabado;
+  reservado_para_cliente?: string | null;
+  data_entrada: string;
+  observacoes?: string | null;
+  created_at?: string;
+  updated_at?: string;
 };
 
 export type CustoSetorDetalhe = {

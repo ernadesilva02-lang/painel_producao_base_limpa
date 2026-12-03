@@ -84,6 +84,7 @@ export function TechnicalClosureModal({
   const [quantidadeBaixaKg, setQuantidadeBaixaKg] = useState<number>(0);
 
   const [arquivarWips, setArquivarWips] = useState(true);
+  const [registrarEstoqueAcabado, setRegistrarEstoqueAcabado] = useState(true);
 
   // Sobra de chão de fábrica
   const [registrarSobra, setRegistrarSobra] = useState(false);
@@ -218,6 +219,7 @@ export function TechnicalClosureModal({
         sobraLarguraMm: registrarSobra ? sobraLarguraMm : undefined,
         sobraEspessuraMicras: registrarSobra ? sobraEspessuraMicras : undefined,
         laudoTecnico: laudo,
+        registrarEstoqueAcabado,
         updatedAtSource,
       });
 
@@ -965,6 +967,24 @@ export function TechnicalClosureModal({
                       />
                     </div>
                   </div>
+
+                  {/* INTEGRAÇÃO COM ESTOQUE DE PRODUTO ACABADO */}
+                  <label className="flex items-start gap-2.5 p-3.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer text-xs">
+                    <input
+                      type="checkbox"
+                      checked={registrarEstoqueAcabado}
+                      onChange={e => setRegistrarEstoqueAcabado(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500"
+                    />
+                    <div>
+                      <span className="font-bold text-slate-900 block">
+                        Conciliar saldo produzido e carimbar Laudo no Estoque de Produtos Acabados
+                      </span>
+                      <span className="text-slate-500">
+                        Paletes já fechados recebem este nº de laudo e o status de liberação sem duplicar peso; qualquer saldo restante ({balance.final.toFixed(1)} kg totais) é lançado automaticamente para expedição.
+                      </span>
+                    </div>
+                  </label>
 
                   {/* AÇÕES DE FINALIZAÇÃO */}
                   <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-slate-200">

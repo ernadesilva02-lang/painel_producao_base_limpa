@@ -64,7 +64,7 @@ export interface SandboxPreset {
   branding: TenantBranding;
 }
 
-export type TenantMemberRole = "ADMIN" | "PCP" | "SETOR";
+export type TenantMemberRole = "ADMIN" | "PCP" | "EXPEDICAO" | "SETOR";
 
 export interface TenantMembership {
   memberId: string;

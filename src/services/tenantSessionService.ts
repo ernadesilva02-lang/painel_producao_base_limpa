@@ -88,6 +88,7 @@ function normalizeRole(raw?: string | null): TenantMemberRole {
   const upper = (raw || "").trim().toUpperCase();
   if (upper === "ADMIN") return "ADMIN";
   if (upper === "PCP") return "PCP";
+  if (upper === "EXPEDICAO") return "EXPEDICAO";
   return "SETOR";
 }
 

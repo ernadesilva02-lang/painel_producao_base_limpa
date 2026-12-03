@@ -13,6 +13,7 @@ export const DEFAULT_ADMIN_EMAILS = [
 export const ROLE_LABELS: Record<UserRole, string> = {
   ADMIN: "Administrador",
   PCP: "PCP / Planejamento",
+  EXPEDICAO: "Expedição / Estoque",
   SETOR: "Terminal de Setor",
 };
 
@@ -25,6 +26,7 @@ export const ADMIN_NAV_ITEMS = [
   "Pedidos / OP",
   "Programação PCP",
   "Produção",
+  "Estoque Acabado",
   "Relatórios",
   "Custos & Insumos",
   "Cadastros",
@@ -40,8 +42,15 @@ export const PCP_NAV_ITEMS = [
   "Pedidos / OP",
   "Programação PCP",
   "Produção",
+  "Estoque Acabado",
   "Relatórios",
   "Cadastros",
+];
+
+export const EXPEDICAO_NAV_ITEMS = [
+  "Estoque Acabado",
+  "Pedidos / OP",
+  "Relatórios",
 ];
 
 export const SETOR_NAV_ITEMS = [
@@ -59,6 +68,7 @@ export function getSuggestedSectorAccounts(
     .replace(/[^a-z0-9-]/g, "");
   return [
     { email: `pcp@${cleanSlug}.local`, name: "Planejamento PCP", role: "PCP", ativo: true },
+    { email: `expedicao@${cleanSlug}.local`, name: "Expedição / Produto Acabado", role: "EXPEDICAO", ativo: true },
     { email: `extrusao@${cleanSlug}.local`, name: "Setor Extrusão", role: "SETOR", setor: "EXTRUSÃO", ativo: true },
     { email: `laminacao@${cleanSlug}.local`, name: "Setor Laminação", role: "SETOR", setor: "LAMINAÇÃO", ativo: true },
     { email: `impressao@${cleanSlug}.local`, name: "Setor Impressão", role: "SETOR", setor: "IMPRESSÃO", ativo: true },
@@ -78,6 +88,7 @@ export interface ResolvedPermissions {
   defaultNavItem: string;
   canManageAccess: boolean;
   canViewCosts: boolean;
+  canManageFinishedStock: boolean;
   canDeleteProduction: boolean;
   canEditProduction: boolean;
   canManageOrders: boolean;
@@ -100,6 +111,7 @@ function inferRoleFromEmailPrefix(email: string): { role: UserRole; setor?: Sect
   const local = email.split("@")[0] || "";
   if (!local) return null;
   if (local.startsWith("pcp")) return { role: "PCP" };
+  if (local.startsWith("exped")) return { role: "EXPEDICAO" };
   if (local.startsWith("extrus")) return { role: "SETOR", setor: "EXTRUSÃO" };
   if (local.startsWith("lamin")) return { role: "SETOR", setor: "LAMINAÇÃO" };
   if (local.startsWith("impres")) return { role: "SETOR", setor: "IMPRESSÃO" };
@@ -133,6 +145,7 @@ function buildPermissions(
       defaultNavItem: "Lançamentos",
       canManageAccess: false,
       canViewCosts: false,
+      canManageFinishedStock: false,
       canDeleteProduction: false,
       canEditProduction: false,
       canManageOrders: false,
@@ -153,6 +166,7 @@ function buildPermissions(
       defaultNavItem: "Visão geral",
       canManageAccess: true,
       canViewCosts: true,
+      canManageFinishedStock: true,
       canDeleteProduction: true,
       canEditProduction: true,
       canManageOrders: true,
@@ -172,11 +186,32 @@ function buildPermissions(
       defaultNavItem: "Visão geral",
       canManageAccess: false,
       canViewCosts: false,
+      canManageFinishedStock: true,
       canDeleteProduction: false,
       canEditProduction: true,
       canManageOrders: true,
       canProgramPcp: true,
       canManageRegistries: true,
+      blocked: false,
+      unregistered: false,
+    };
+  }
+
+  if (role === "EXPEDICAO") {
+    return {
+      email,
+      role: "EXPEDICAO",
+      roleLabel: "Expedição / Estoque",
+      allowedNavItems: EXPEDICAO_NAV_ITEMS,
+      defaultNavItem: "Estoque Acabado",
+      canManageAccess: false,
+      canViewCosts: false,
+      canManageFinishedStock: true,
+      canDeleteProduction: false,
+      canEditProduction: false,
+      canManageOrders: false,
+      canProgramPcp: false,
+      canManageRegistries: false,
       blocked: false,
       unregistered: false,
     };
@@ -192,6 +227,7 @@ function buildPermissions(
     defaultNavItem: "Lançamentos",
     canManageAccess: false,
     canViewCosts: false,
+    canManageFinishedStock: false,
     canDeleteProduction: false,
     canEditProduction: true,
     canManageOrders: false,

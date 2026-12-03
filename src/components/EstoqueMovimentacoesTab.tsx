@@ -474,6 +474,30 @@ export function EstoqueMovimentacoesTab({
                       text: "text-slate-700",
                       icon: <FileCheck className="w-3.5 h-3.5" />,
                     },
+                    ENTRADA_ACABADO: {
+                      label: "Entrada Acabado",
+                      bg: "bg-emerald-50 text-emerald-700 border-emerald-200",
+                      text: "text-emerald-700",
+                      icon: <ArrowDownRight className="w-3.5 h-3.5" />,
+                    },
+                    RESERVA_ACABADO: {
+                      label: "Reserva Acabado",
+                      bg: "bg-indigo-50 text-indigo-700 border-indigo-200",
+                      text: "text-indigo-700",
+                      icon: <FileCheck className="w-3.5 h-3.5" />,
+                    },
+                    EXPEDICAO_NF: {
+                      label: "Expedição NF-e",
+                      bg: "bg-rose-50 text-rose-700 border-rose-200",
+                      text: "text-rose-700",
+                      icon: <ArrowUpRight className="w-3.5 h-3.5" />,
+                    },
+                    ESTORNO_ACABADO: {
+                      label: "Estorno Acabado",
+                      bg: "bg-amber-50 text-amber-700 border-amber-200",
+                      text: "text-amber-700",
+                      icon: <Repeat className="w-3.5 h-3.5" />,
+                    },
                   };
 
                   const currentType = typeConfig[mov.tipo_movimento] || typeConfig.AJUSTE_INVENTARIO;

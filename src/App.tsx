@@ -75,6 +75,7 @@ import {
   ShieldAlert,
   Building2,
   FlaskConical,
+  PackageCheck,
 } from "lucide-react";
 import {
   AuthSession,
@@ -89,6 +90,7 @@ import { LoginScreen } from "./components/LoginScreen";
 import { DatabaseMigrationModal } from "./components/DatabaseMigrationModal";
 import { TechnicalClosureModal } from "./components/TechnicalClosureModal";
 import { CostAndSuppliesView } from "./components/CostAndSuppliesView";
+import { EstoqueAcabadoView } from "./components/EstoqueAcabadoView";
 import { SaasPlatformPanel } from "./components/SaasPlatformPanel";
 import { MultiTenantContext, SaasTenantRecord, TenantBranding } from "./types/saas";
 import {
@@ -147,6 +149,7 @@ const NAV_ITEMS = [
   { name: "Pedidos / OP", icon: FileText },
   { name: "Programação PCP", icon: Zap },
   { name: "Produção", icon: Disc },
+  { name: "Estoque Acabado", icon: PackageCheck },
   { name: "Relatórios", icon: ClipboardList },
   { name: "Custos & Insumos", icon: Coins },
   { name: "Cadastros", icon: Settings },
@@ -1551,6 +1554,8 @@ export default function App() {
                   ? "Programação e reprogramação PCP"
                   : active === "Produção"
                   ? "Filas de produção"
+                  : active === "Estoque Acabado"
+                  ? "Estoque de produtos acabados & expedição"
                   : active === "Relatórios"
                   ? "Histórico de produção"
                   : active === "Custos & Insumos"
@@ -1576,6 +1581,8 @@ export default function App() {
                   ? "Programe pedidos pendentes ou transfira uma OP já programada para outra máquina ou setor."
                   : active === "Produção"
                   ? "Selecione uma OP programada para registrar um novo apontamento."
+                  : active === "Estoque Acabado"
+                  ? "Controle de saldo em galpão por lote, endereçamento, reserva por cliente e baixas parciais ou totais com NF-e."
                   : active === "Relatórios"
                   ? "Consulte e corrija apontamentos reais com filtros operacionais."
                   : active === "Custos & Insumos"
@@ -1587,7 +1594,7 @@ export default function App() {
                   : "Acompanhe o avanço real de cada pedido, do mais antigo ao mais novo."}
               </p>
             </div>
-            {active === "Pedidos / OP" && (
+            {active === "Pedidos / OP" && permissions.canManageOrders && (
               <button
                 className="new-order-button"
                 onClick={() => {
@@ -1659,7 +1666,7 @@ export default function App() {
               onOrder={setMonthlyOrder}
             />
           ) : (
-            !["Relatórios", "Cadastros", "Central de prazos", "Custos & Insumos", "SaaS & White-Label"].includes(active) && (
+            !["Relatórios", "Cadastros", "Central de prazos", "Custos & Insumos", "SaaS & White-Label", "Estoque Acabado"].includes(active) && (
               <section className="metrics">
                 <Metric label="Pedidos ativos" value={metrics.active} detail="Exclui OPs finalizadas" tone="blue" />
                 <Metric label="Em produção" value={metrics.producing} detail="Alguma etapa em andamento" tone="green" />
@@ -1669,7 +1676,17 @@ export default function App() {
             )
           )}
 
-          {active === "Custos & Insumos" && permissions.canViewCosts ? (
+          {active === "Estoque Acabado" && permissions.canManageFinishedStock ? (
+            <EstoqueAcabadoView
+              orders={data.orders}
+              clients={data.clients}
+              products={data.products}
+              currentUserName={session.user.name || session.user.email}
+              canManage={permissions.canManageFinishedStock}
+              canDelete={permissions.role === "ADMIN"}
+              onNotify={(msg) => setNotice(msg)}
+            />
+          ) : active === "Custos & Insumos" && permissions.canViewCosts ? (
             <CostAndSuppliesView
               orders={data.orders}
               records={data.records}
@@ -1712,7 +1729,7 @@ export default function App() {
               onSaveAccessProfiles={updateAccessProfiles}
             />
           ) : (
-            !["Visão geral", "Central de prazos", "Lançamentos", "Relatório diário", "Painel mensal", "Custos & Insumos", "SaaS & White-Label"].includes(active) && (
+            !["Visão geral", "Central de prazos", "Lançamentos", "Relatório diário", "Painel mensal", "Custos & Insumos", "SaaS & White-Label", "Estoque Acabado"].includes(active) && (
               <section className="panel">
                 <div className="panel-head">
                   {active === "Pedidos / OP" && (
@@ -2093,7 +2110,7 @@ export default function App() {
                   </div>
                 </section>
 
-                {editing && permissions.role !== "SETOR" ? (
+                {editing && permissions.canManageOrders ? (
                   <EditOrderForm
                     order={selected}
                     clients={data.clients}
@@ -2103,7 +2120,7 @@ export default function App() {
                     onSave={updateOrder}
                     onCancel={() => setEditing(false)}
                   />
-                ) : active === "Programação PCP" && permissions.role !== "SETOR" ? (
+                ) : active === "Programação PCP" && permissions.canProgramPcp ? (
                   <ProgrammingForm
                     order={selected}
                     machines={data.machines}
@@ -2119,9 +2136,9 @@ export default function App() {
                     operators={data.operators}
                     saving={saving}
                     onSave={registerProduction}
-                    onEditRecord={permissions.role !== "SETOR" ? setSelectedRecord : undefined}
+                    onEditRecord={permissions.canEditProduction ? setSelectedRecord : undefined}
                   />
-                ) : permissions.role !== "SETOR" ? (
+                ) : permissions.canManageOrders ? (
                   <OrderManagement
                     order={selected}
                     records={data.records}
