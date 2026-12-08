@@ -92,7 +92,25 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
     const camadas = getEffectiveCamadasConfig(ext);
     const isCoex = camadas.length > 1;
     const perfilNome = ext?.maquinaExtrusao ? EXTRUSORA_PERFIS[ext.maquinaExtrusao].nome : "Extrusão";
-    const colCount = hideFormulationPct ? 3 : isCoex ? 5 : 4;
+    const colCount = hideFormulationPct ? 3 : isCoex ? 6 : 4;
+
+    const totalGlobalByMaterial = new Map<string, number>();
+    for (const r of rows) {
+      const key = (r.insumoId || r.insumoCodigo || r.insumoNome || "").trim().toUpperCase();
+      if (!key) continue;
+      totalGlobalByMaterial.set(
+        key,
+        Math.round(((totalGlobalByMaterial.get(key) || 0) + (Number(r.percentual) || 0)) * 10000) / 10000
+      );
+    }
+    const fmtGeralPct = (val: number): string => {
+      const clean = Math.round(val * 100) / 100;
+      const minDigits = clean > 0 && clean < 1 ? 2 : clean % 1 === 0 ? 0 : 1;
+      return `${clean.toLocaleString("pt-BR", {
+        minimumFractionDigits: minDigits,
+        maximumFractionDigits: 2,
+      })}%`;
+    };
 
     const formulaRowsHtml = rows.length
       ? isCoex
@@ -128,6 +146,10 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
                         : layer.proporcaoPct > 0
                         ? (Number(item.percentual) / layer.proporcaoPct) * 100
                         : item.percentual;
+                    const matKey = (item.insumoId || item.insumoCodigo || item.insumoNome || "").trim().toUpperCase();
+                    const geralPct = matKey
+                      ? totalGlobalByMaterial.get(matKey) ?? (Number(item.percentual) || 0)
+                      : Number(item.percentual) || 0;
                     return `
                   <tr>
                     <td class="num">${idx + 1}</td>
@@ -144,7 +166,8 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
                           <td class="num">${Number(item.percentual).toLocaleString("pt-BR", {
                             minimumFractionDigits: 1,
                             maximumFractionDigits: 2,
-                          })}%</td>`
+                          })}%</td>
+                          <td class="num strong-cell">${fmtGeralPct(geralPct)}</td>`
                     }
                     <td class="num strong-cell">${item.kgPorBatida.toLocaleString("pt-BR", {
                       minimumFractionDigits: 2,
@@ -229,10 +252,10 @@ function buildSectorBodyHtml(order: Order, sector: Sector, hideFormulationPct: b
                 hideFormulationPct
                   ? ""
                   : isCoex
-                  ? `<th style="width:86px" class="num">Na Camada (%)</th><th style="width:76px" class="num">Global (%)</th>`
+                  ? `<th style="width:80px" class="num">Na Camada (%)</th><th style="width:70px" class="num">Global (%)</th><th style="width:70px" class="num">Geral %</th>`
                   : `<th style="width:95px" class="num">Proporção (%)</th>`
               }
-              <th style="width:120px" class="num">Qtd p/ Batida</th>
+              <th style="width:110px" class="num">Qtd p/ Batida</th>
             </tr>
           </thead>
           <tbody>
@@ -614,8 +637,12 @@ export async function printOpTechnicalSheets(options: {
           : sec === "EXTRUSÃO"
           ? 4
           : 3;
+      const isLaminacaoConference = sec === "LAMINAÇÃO";
+      const conferenceColsHtml = isLaminacaoConference
+        ? "<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        : "<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>";
       const conferenceRowsHtml = Array.from({ length: conferenceRowCount })
-        .map(() => `<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>`)
+        .map(() => conferenceColsHtml)
         .join("");
 
       return `
@@ -703,7 +730,19 @@ export async function printOpTechnicalSheets(options: {
           </div>
           <table class="data-table sign-table">
             <thead>
-              <tr>
+              ${
+                isLaminacaoConference
+                  ? `<tr>
+                <th>Data</th>
+                <th>Turno</th>
+                <th>Bob. Impresso</th>
+                <th>Bob. Capa</th>
+                <th>Qtd Produzida (kg)</th>
+                <th>Aparas (kg)</th>
+                <th>Adesivo</th>
+                <th>Catalizador</th>
+              </tr>`
+                  : `<tr>
                 <th>Data</th>
                 <th>Turno</th>
                 <th>Máquina</th>
@@ -711,7 +750,8 @@ export async function printOpTechnicalSheets(options: {
                 <th>Qtd Produzida (kg)</th>
                 <th>Aparas (kg)</th>
                 <th>Visto / Conferência</th>
-              </tr>
+              </tr>`
+              }
             </thead>
             <tbody>
               ${conferenceRowsHtml}
@@ -837,7 +877,8 @@ export async function printOpTechnicalSheets(options: {
     .op-page.sector-laminacao .data-table th, .op-page.sector-laminacao .data-table td { padding: 3.5px 7px; font-size: 9.5px; }
     .op-page.sector-laminacao .obs-box { padding: 6px 8px; min-height: 32px; }
     .op-page.sector-laminacao .drawing-canvas { height: 168px; min-height: 164px; max-height: 176px; }
-    .op-page.sector-laminacao .sign-table td { height: 19px; padding: 2px 7px; }
+    .op-page.sector-laminacao .sign-table th { padding: 4px 5px; font-size: 8.5px; white-space: nowrap; }
+    .op-page.sector-laminacao .sign-table td { height: 19px; padding: 2px 5px; }
     .lam-total-row td { background: #f1f5f9; border-top: 1px solid #94a3b8; }
     .op-footer { margin-top: auto; padding-top: 6px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 8.5px; color: #64748b; }
   </style>

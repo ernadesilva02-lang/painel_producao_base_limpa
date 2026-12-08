@@ -190,6 +190,24 @@ export function OpTechnicalSheetPanel({
     () => calculateBatchWeightsKg(extrusao.formulacao || [], extrusao.pesoBatidaKg || 100),
     [extrusao.formulacao, extrusao.pesoBatidaKg]
   );
+  const totalGlobalByMaterial = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of batchWeights) {
+      const key = (item.insumoId || item.insumoCodigo || item.insumoNome || "").trim().toUpperCase();
+      if (!key) continue;
+      const prev = map.get(key) || 0;
+      map.set(key, Math.round((prev + (Number(item.percentual) || 0)) * 10000) / 10000);
+    }
+    return map;
+  }, [batchWeights]);
+  const formatGeralPct = (val: number): string => {
+    const clean = Math.round(val * 100) / 100;
+    const minDigits = clean > 0 && clean < 1 ? 2 : clean % 1 === 0 ? 0 : 1;
+    return clean.toLocaleString("pt-BR", {
+      minimumFractionDigits: minDigits,
+      maximumFractionDigits: 2,
+    });
+  };
 
   const draftOrderForValidation: Order = useMemo(
     () => ({
@@ -1173,14 +1191,19 @@ export function OpTechnicalSheetPanel({
                             </th>
                           )}
                           {!hidePct && isCoex && <th className="py-2 px-3 text-right w-24">Global (%)</th>}
-                          <th className="py-2 px-3 text-right w-32">Qtd p/ Batida</th>
+                          <th className={`py-2 px-3 text-right ${hidePct ? "w-32" : "w-28 uppercase"}`}>
+                            {hidePct ? "Qtd p/ Batida" : "Geral %"}
+                          </th>
                           {!hidePct && !isLocked && <th className="py-2 px-2 w-10" />}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {layerRows.length === 0 ? (
                           <tr>
-                            <td colSpan={hidePct ? 2 : isCoex ? 5 : 4} className="py-4 px-3 text-center text-slate-500">
+                            <td
+                              colSpan={hidePct ? 2 : isCoex ? (isLocked ? 4 : 5) : isLocked ? 3 : 4}
+                              className="py-4 px-3 text-center text-slate-500"
+                            >
                               {hidePct
                                 ? "Nenhum insumo cadastrado nesta camada."
                                 : `Nenhum insumo na ${layer.nome}. Clique em adicionar para compor 100%.`}
@@ -1194,6 +1217,12 @@ export function OpTechnicalSheetPanel({
                                 : layer.proporcaoPct > 0 && row.camada
                                 ? Math.round(((Number(row.percentual) || 0) / layer.proporcaoPct) * 100 * 100) / 100
                                 : row.percentual;
+                            const materialKey = (row.insumoId || row.insumoCodigo || row.insumoNome || "")
+                              .trim()
+                              .toUpperCase();
+                            const geralPct = materialKey
+                              ? totalGlobalByMaterial.get(materialKey) ?? (Number(row.percentual) || 0)
+                              : Number(row.percentual) || 0;
 
                             return (
                               <tr key={idx} className="hover:bg-slate-50/60">
@@ -1249,11 +1278,17 @@ export function OpTechnicalSheetPanel({
                                 )}
 
                                 <td className="py-2 px-3 text-right font-mono font-bold text-slate-900 tabular-nums">
-                                  {row.kgPorBatida.toLocaleString("pt-BR", {
-                                    minimumFractionDigits: 2,
-                                    maximumFractionDigits: 3,
-                                  })}{" "}
-                                  kg
+                                  {hidePct ? (
+                                    <>
+                                      {row.kgPorBatida.toLocaleString("pt-BR", {
+                                        minimumFractionDigits: 2,
+                                        maximumFractionDigits: 3,
+                                      })}{" "}
+                                      kg
+                                    </>
+                                  ) : (
+                                    <>{formatGeralPct(geralPct)} %</>
+                                  )}
                                 </td>
 
                                 {!hidePct && !isLocked && (
