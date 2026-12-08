@@ -749,7 +749,7 @@ export async function printOpTechnicalSheets(options: {
                 <th>Operador</th>
                 <th>Qtd Produzida (kg)</th>
                 <th>Aparas (kg)</th>
-                <th>Visto / Conferência</th>
+                <th>${sec === "REBOBINADEIRA" ? "Refile (kg)" : "Visto / Conferência"}</th>
               </tr>`
               }
             </thead>
