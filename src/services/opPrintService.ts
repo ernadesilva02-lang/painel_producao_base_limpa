@@ -638,8 +638,11 @@ export async function printOpTechnicalSheets(options: {
           ? 4
           : 3;
       const isLaminacaoConference = sec === "LAMINAÇÃO";
+      const isImpressaoConference = sec === "IMPRESSÃO";
       const conferenceColsHtml = isLaminacaoConference
         ? "<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
+        : isImpressaoConference
+        ? "<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td><td></td><td></td></tr>"
         : "<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td><td></td></tr>";
       const conferenceRowsHtml = Array.from({ length: conferenceRowCount })
         .map(() => conferenceColsHtml)
@@ -742,6 +745,18 @@ export async function printOpTechnicalSheets(options: {
                 <th>Adesivo</th>
                 <th>Catalizador</th>
               </tr>`
+                  : isImpressaoConference
+                  ? `<tr>
+                <th>Data</th>
+                <th>Nº Bob</th>
+                <th>Peso Bob</th>
+                <th>Operador</th>
+                <th>Bobina Imp (kg)</th>
+                <th>Tinta</th>
+                <th>Entrada</th>
+                <th>Saída</th>
+                <th>Saldo</th>
+              </tr>`
                   : `<tr>
                 <th>Data</th>
                 <th>Turno</th>
@@ -757,6 +772,11 @@ export async function printOpTechnicalSheets(options: {
               ${conferenceRowsHtml}
             </tbody>
           </table>
+          ${
+            isImpressaoConference
+              ? `<div class="imp-aparas-bar"><span>APARAS (KG): __________________________</span></div>`
+              : ""
+          }
         </section>
 
         <footer class="op-footer">
@@ -877,8 +897,9 @@ export async function printOpTechnicalSheets(options: {
     .op-page.sector-laminacao .data-table th, .op-page.sector-laminacao .data-table td { padding: 3.5px 7px; font-size: 9.5px; }
     .op-page.sector-laminacao .obs-box { padding: 6px 8px; min-height: 32px; }
     .op-page.sector-laminacao .drawing-canvas { height: 168px; min-height: 164px; max-height: 176px; }
-    .op-page.sector-laminacao .sign-table th { padding: 4px 5px; font-size: 8.5px; white-space: nowrap; }
-    .op-page.sector-laminacao .sign-table td { height: 19px; padding: 2px 5px; }
+    .op-page.sector-laminacao .sign-table th, .op-page.sector-impressao .sign-table th { padding: 4px 5px; font-size: 8.5px; white-space: nowrap; }
+    .op-page.sector-laminacao .sign-table td, .op-page.sector-impressao .sign-table td { height: 19px; padding: 2px 5px; }
+    .imp-aparas-bar { padding: 5px 8px; border-top: 1px solid #94a3b8; background: #f8fafc; font-size: 9px; font-weight: 800; color: #0f172a; letter-spacing: 0.03em; }
     .lam-total-row td { background: #f1f5f9; border-top: 1px solid #94a3b8; }
     .op-footer { margin-top: auto; padding-top: 6px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; font-size: 8.5px; color: #64748b; }
   </style>

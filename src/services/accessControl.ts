@@ -31,6 +31,7 @@ export const ADMIN_NAV_ITEMS = [
   "Custos & Insumos",
   "Cadastros",
   "SaaS & White-Label",
+  "Especificação ERP",
 ];
 
 export const PCP_NAV_ITEMS = [

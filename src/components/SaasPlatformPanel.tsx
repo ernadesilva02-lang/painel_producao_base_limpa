@@ -1483,7 +1483,15 @@ export function SaasPlatformPanel({
                   Cria tabelas <code>tenants</code> e <code>tenant_members</code>, adiciona <code>tenant_id</code> em todas as tabelas, converte <code>app_storage</code> para chave composta, ativa RLS e cria a RPC atômica de baixa WIP.
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onNavigate("Especificação ERP")}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-bold cursor-pointer transition whitespace-nowrap"
+                >
+                  <ExternalLink size={14} />
+                  <span>Abrir Especificação ERP (DER + Regras + PDF)</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleCopySql()}

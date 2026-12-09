@@ -76,6 +76,7 @@ import {
   Building2,
   FlaskConical,
   PackageCheck,
+  FileCode2,
 } from "lucide-react";
 import {
   AuthSession,
@@ -92,6 +93,7 @@ import { TechnicalClosureModal } from "./components/TechnicalClosureModal";
 import { CostAndSuppliesView } from "./components/CostAndSuppliesView";
 import { EstoqueAcabadoView } from "./components/EstoqueAcabadoView";
 import { SaasPlatformPanel } from "./components/SaasPlatformPanel";
+import { ErpHandoverSpecView } from "./components/ErpHandoverSpecView";
 import { MultiTenantContext, SaasTenantRecord, TenantBranding } from "./types/saas";
 import {
   applyTenantBranding,
@@ -154,6 +156,7 @@ const NAV_ITEMS = [
   { name: "Custos & Insumos", icon: Coins },
   { name: "Cadastros", icon: Settings },
   { name: "SaaS & White-Label", icon: Building2 },
+  { name: "Especificação ERP", icon: FileCode2 },
 ];
 
 export default function App() {
@@ -1564,6 +1567,8 @@ export default function App() {
                   ? "Cadastros operacionais"
                   : active === "SaaS & White-Label"
                   ? "Plataforma SaaS & White-Label"
+                  : active === "Especificação ERP"
+                  ? "Especificação Técnica & Handover ERP"
                   : "Pedidos e ordens de produção"}
               </h1>
               <p>
@@ -1591,6 +1596,8 @@ export default function App() {
                   ? "Mantenha as listas usadas nos formulários de pedidos e apontamentos."
                   : active === "SaaS & White-Label"
                   ? "Personalize a marca da fábrica, implante novos clientes de embalagens flexíveis, demonstre no Sandbox e exporte o SQL Multi-Tenant."
+                  : active === "Especificação ERP"
+                  ? "Documentação completa de arquitetura, DER, script DDL SQL, regras MRP, ciclo da OP, rastreabilidade, integrações e pacote para implantação em ERP."
                   : "Acompanhe o avanço real de cada pedido, do mais antigo ao mais novo."}
               </p>
             </div>
@@ -1666,7 +1673,7 @@ export default function App() {
               onOrder={setMonthlyOrder}
             />
           ) : (
-            !["Relatórios", "Cadastros", "Central de prazos", "Custos & Insumos", "SaaS & White-Label", "Estoque Acabado"].includes(active) && (
+            !["Relatórios", "Cadastros", "Central de prazos", "Custos & Insumos", "SaaS & White-Label", "Especificação ERP", "Estoque Acabado"].includes(active) && (
               <section className="metrics">
                 <Metric label="Pedidos ativos" value={metrics.active} detail="Exclui OPs finalizadas" tone="blue" />
                 <Metric label="Em produção" value={metrics.producing} detail="Alguma etapa em andamento" tone="green" />
@@ -1711,6 +1718,8 @@ export default function App() {
               onNavigate={navigate}
               onSeedFlexiblePackage={handleSeedFlexiblePackage}
             />
+          ) : active === "Especificação ERP" && permissions.canManageAccess ? (
+            <ErpHandoverSpecView branding={branding} />
           ) : active === "Cadastros" && permissions.canManageRegistries ? (
             <RegistryPanel
               kind={registryKind}
@@ -1729,7 +1738,7 @@ export default function App() {
               onSaveAccessProfiles={updateAccessProfiles}
             />
           ) : (
-            !["Visão geral", "Central de prazos", "Lançamentos", "Relatório diário", "Painel mensal", "Custos & Insumos", "SaaS & White-Label", "Estoque Acabado"].includes(active) && (
+            !["Visão geral", "Central de prazos", "Lançamentos", "Relatório diário", "Painel mensal", "Custos & Insumos", "SaaS & White-Label", "Especificação ERP", "Estoque Acabado"].includes(active) && (
               <section className="panel">
                 <div className="panel-head">
                   {active === "Pedidos / OP" && (
