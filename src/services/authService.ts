@@ -1,9 +1,16 @@
 import {
-  SUPABASE_URL,
-  SUPABASE_KEY,
+  getActiveSupabaseUrl,
+  getActiveSupabaseKey,
   setAccessTokenProvider,
   setUnauthorizedHandler,
+  invalidateApiMemoryCache,
 } from "./supabaseApi";
+import {
+  exitContingencyOfflineMode,
+  getContingencyOfflineSession,
+  isContingencyOfflineMode,
+  isQuotaOrSuspendedError,
+} from "./dbConfigService";
 import { getActiveTenantBranding } from "./tenantService";
 import { clearTenantSession } from "./tenantSessionService";
 
@@ -111,6 +118,9 @@ function parseSupabaseTokenResponse(data: any): AuthSession {
 
 function translateAuthError(rawMsg: string, status: number): string {
   const m = (rawMsg || "").toLowerCase();
+  if (isQuotaOrSuspendedError(status, rawMsg)) {
+    return "Cota de banda do Supabase atingida ou projeto suspenso. Clique em 'Contingência & Backup' abaixo para usar um banco de backup ou operar offline.";
+  }
   if (m.includes("invalid login credentials") || m.includes("invalid_grant")) {
     return "E-mail ou senha incorretos.";
   }
@@ -135,19 +145,22 @@ export async function signInWithPassword(email: string, password: string): Promi
     throw new Error("Informe e-mail e senha para entrar.");
   }
 
+  exitContingencyOfflineMode();
+  invalidateApiMemoryCache();
+
   let res: Response;
   try {
-    res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+    res = await fetch(`${getActiveSupabaseUrl()}/auth/v1/token?grant_type=password`, {
       method: "POST",
       headers: {
-        apikey: SUPABASE_KEY,
+        apikey: getActiveSupabaseKey(),
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ email: cleanEmail, password }),
       cache: "no-store",
     });
   } catch {
-    throw new Error("Sem conexão com o servidor. Verifique a internet e tente novamente.");
+    throw new Error("Sem conexão com o servidor. Verifique a internet ou use o Modo Contingência.");
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -169,15 +182,16 @@ export async function signInWithPassword(email: string, password: string): Promi
 }
 
 export async function refreshCurrentSession(): Promise<boolean> {
+  if (isContingencyOfflineMode()) return true;
   if (!currentSession?.refresh_token) return false;
   if (refreshInFlight) return refreshInFlight;
 
   refreshInFlight = (async () => {
     try {
-      const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+      const res = await fetch(`${getActiveSupabaseUrl()}/auth/v1/token?grant_type=refresh_token`, {
         method: "POST",
         headers: {
-          apikey: SUPABASE_KEY,
+          apikey: getActiveSupabaseKey(),
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ refresh_token: currentSession!.refresh_token }),
@@ -211,6 +225,11 @@ export async function refreshCurrentSession(): Promise<boolean> {
 }
 
 export async function restoreSession(): Promise<AuthSession | null> {
+  const contingency = getContingencyOfflineSession();
+  if (contingency?.active) {
+    return createContingencySession();
+  }
+
   setUnauthorizedHandler(async () => {
     const ok = await refreshCurrentSession();
     if (!ok) {
@@ -251,14 +270,16 @@ export async function restoreSession(): Promise<AuthSession | null> {
 
 export async function signOut(): Promise<void> {
   const token = currentSession?.access_token;
+  exitContingencyOfflineMode();
+  invalidateApiMemoryCache();
   applySession(null);
 
-  if (token) {
+  if (token && token !== "sandbox-demo-token" && token !== "contingency-offline-token") {
     try {
-      await fetch(`${SUPABASE_URL}/auth/v1/logout`, {
+      await fetch(`${getActiveSupabaseUrl()}/auth/v1/logout`, {
         method: "POST",
         headers: {
-          apikey: SUPABASE_KEY,
+          apikey: getActiveSupabaseKey(),
           Authorization: `Bearer ${token}`,
         },
       });
@@ -277,6 +298,25 @@ export function createDemoSession(): AuthSession {
       id: "demo-founder-user",
       email: "demo@saas-embalagens.com",
       name: "Diretor Demo (Sandbox)",
+    },
+  };
+  currentSession = session;
+  setAccessTokenProvider(null);
+  clearRefreshTimer();
+  notifySessionListeners(session);
+  return session;
+}
+
+export function createContingencySession(): AuthSession {
+  const offline = getContingencyOfflineSession();
+  const session: AuthSession = {
+    access_token: "contingency-offline-token",
+    refresh_token: "contingency-offline-refresh",
+    expires_at: Date.now() + 24 * 60 * 60 * 1000,
+    user: {
+      id: "contingency-local-user",
+      email: offline?.email || "ernadesilva02@gmail.com",
+      name: offline?.name || "Operação em Contingência Local",
     },
   };
   currentSession = session;

@@ -8,7 +8,8 @@ import {
   TenantMemberRole,
   TenantMembership,
 } from "../types/saas";
-import { SUPABASE_URL, getAuthHeaders } from "./supabaseApi";
+import { getActiveSupabaseUrl, getAuthHeaders } from "./supabaseApi";
+import { isContingencyOfflineMode } from "./dbConfigService";
 import { isDefaultAdminEmail } from "./accessControl";
 import {
   applyTenantBranding,
@@ -174,7 +175,7 @@ export async function resolveTenantSession(
   userId?: string
 ): Promise<MultiTenantContext> {
   const cleanEmail = (email || "").trim().toLowerCase();
-  if (!cleanEmail || isSandboxMode()) {
+  if (!cleanEmail || isSandboxMode() || isContingencyOfflineMode()) {
     setActiveTenantDbId(null);
     currentContext = { ...EMPTY_CONTEXT, resolvedForEmail: cleanEmail || null };
     notifyContextListeners();
@@ -182,14 +183,15 @@ export async function resolveTenantSession(
   }
 
   try {
+    const baseUrl = getActiveSupabaseUrl();
     const headers = getAuthHeaders();
     const [membersRes, tenantsRes] = await Promise.all([
       fetch(
-        `${SUPABASE_URL}/rest/v1/tenant_members?select=id,tenant_id,user_id,email,nome,role,setor_permitido,ativo&ativo=eq.true`,
+        `${baseUrl}/rest/v1/tenant_members?select=id,tenant_id,user_id,email,nome,role,setor_permitido,ativo&ativo=eq.true`,
         { headers, cache: "no-store" }
       ),
       fetch(
-        `${SUPABASE_URL}/rest/v1/tenants?select=id,slug,nome_fantasia,razao_social,cnpj,endereco,cidade_uf,logo_url,cor_primaria,marca_etiqueta,plano_id,status_assinatura,max_maquinas,max_usuarios`,
+        `${baseUrl}/rest/v1/tenants?select=id,slug,nome_fantasia,razao_social,cnpj,endereco,cidade_uf,logo_url,cor_primaria,marca_etiqueta,plano_id,status_assinatura,max_maquinas,max_usuarios`,
         { headers, cache: "no-store" }
       ),
     ]);
@@ -334,13 +336,13 @@ export function clearTenantSession(): void {
 }
 
 export async function syncTenantBrandingToDb(branding: TenantBranding): Promise<void> {
-  if (!currentContext.multiTenantDbActive || !currentContext.activeTenantId || isSandboxMode()) {
+  if (!currentContext.multiTenantDbActive || !currentContext.activeTenantId || isSandboxMode() || isContingencyOfflineMode()) {
     return;
   }
   const tenantId = currentContext.activeTenantId;
   try {
     const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/tenants?id=eq.${encodeURIComponent(tenantId)}`,
+      `${getActiveSupabaseUrl()}/rest/v1/tenants?id=eq.${encodeURIComponent(tenantId)}`,
       {
         method: "PATCH",
         headers: getAuthHeaders({ "Content-Type": "application/json" }),
@@ -386,7 +388,7 @@ export async function syncTenantBrandingToDb(branding: TenantBranding): Promise<
 export async function syncTenantMembersFromProfiles(
   profiles: UserAccessProfile[]
 ): Promise<void> {
-  if (!currentContext.multiTenantDbActive || !currentContext.activeTenantId || isSandboxMode()) {
+  if (!currentContext.multiTenantDbActive || !currentContext.activeTenantId || isSandboxMode() || isContingencyOfflineMode()) {
     return;
   }
   const tenantId = currentContext.activeTenantId;
@@ -406,7 +408,7 @@ export async function syncTenantMembersFromProfiles(
 
   try {
     await fetch(
-      `${SUPABASE_URL}/rest/v1/tenant_members?on_conflict=tenant_id,email`,
+      `${getActiveSupabaseUrl()}/rest/v1/tenant_members?on_conflict=tenant_id,email`,
       {
         method: "POST",
         headers: getAuthHeaders({
@@ -424,10 +426,10 @@ export async function syncTenantMembersFromProfiles(
 export async function provisionTenantInDb(
   tenant: SaasTenantRecord
 ): Promise<string | null> {
-  if (!currentContext.multiTenantDbActive || isSandboxMode()) {
+  if (!currentContext.multiTenantDbActive || isSandboxMode() || isContingencyOfflineMode()) {
     return null;
   }
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/provision_saas_tenant`, {
+  const res = await fetch(`${getActiveSupabaseUrl()}/rest/v1/rpc/provision_saas_tenant`, {
     method: "POST",
     headers: getAuthHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
@@ -457,22 +459,23 @@ export async function provisionTenantInDb(
 }
 
 export async function loadPlatformTenantsFromDb(): Promise<SaasTenantRecord[]> {
-  if (!currentContext.multiTenantDbActive || isSandboxMode()) {
+  if (!currentContext.multiTenantDbActive || isSandboxMode() || isContingencyOfflineMode()) {
     return [];
   }
   try {
+    const baseUrl = getActiveSupabaseUrl();
     const headers = getAuthHeaders();
     const [tenantsRes, subsRes, membersRes] = await Promise.all([
       fetch(
-        `${SUPABASE_URL}/rest/v1/tenants?select=id,slug,nome_fantasia,razao_social,cnpj,endereco,cidade_uf,logo_url,cor_primaria,marca_etiqueta,plano_id,status_assinatura,max_maquinas,max_usuarios,trial_ate,created_at&order=created_at.asc`,
+        `${baseUrl}/rest/v1/tenants?select=id,slug,nome_fantasia,razao_social,cnpj,endereco,cidade_uf,logo_url,cor_primaria,marca_etiqueta,plano_id,status_assinatura,max_maquinas,max_usuarios,trial_ate,created_at&order=created_at.asc`,
         { headers, cache: "no-store" }
       ),
       fetch(
-        `${SUPABASE_URL}/rest/v1/tenant_subscriptions?select=tenant_id,valor_mensal`,
+        `${baseUrl}/rest/v1/tenant_subscriptions?select=tenant_id,valor_mensal`,
         { headers, cache: "no-store" }
       ),
       fetch(
-        `${SUPABASE_URL}/rest/v1/tenant_members?select=tenant_id,email,role,ativo&ativo=eq.true`,
+        `${baseUrl}/rest/v1/tenant_members?select=tenant_id,email,role,ativo&ativo=eq.true`,
         { headers, cache: "no-store" }
       ),
     ]);
@@ -574,8 +577,9 @@ export async function updateTenantInDb(
   if (patch.maxMaquinas !== undefined) body.max_maquinas = patch.maxMaquinas;
   if (patch.maxUsuarios !== undefined) body.max_usuarios = patch.maxUsuarios;
 
+  const baseUrl = getActiveSupabaseUrl();
   const res = await fetch(
-    `${SUPABASE_URL}/rest/v1/tenants?id=eq.${encodeURIComponent(tenantId)}`,
+    `${baseUrl}/rest/v1/tenants?id=eq.${encodeURIComponent(tenantId)}`,
     {
       method: "PATCH",
       headers: getAuthHeaders({ "Content-Type": "application/json" }),
@@ -589,7 +593,7 @@ export async function updateTenantInDb(
 
   if (patch.valorMensal !== undefined) {
     await fetch(
-      `${SUPABASE_URL}/rest/v1/tenant_subscriptions?on_conflict=tenant_id`,
+      `${baseUrl}/rest/v1/tenant_subscriptions?on_conflict=tenant_id`,
       {
         method: "POST",
         headers: getAuthHeaders({

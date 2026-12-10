@@ -10,9 +10,17 @@ import {
   Settings,
   CheckCircle2,
   FlaskConical,
+  Database,
+  CloudOff,
+  Server,
 } from "lucide-react";
 import { signInWithPassword, AuthSession } from "../services/authService";
 import { getLoginScreenBranding } from "../services/tenantService";
+import {
+  getDbConnectionOverride,
+  isContingencyOfflineMode,
+} from "../services/dbConfigService";
+import { ContingencyDbModal } from "./ContingencyDbModal";
 
 export function LoginScreen({
   onLoginSuccess,
@@ -28,6 +36,11 @@ export function LoginScreen({
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [bgLoaded, setBgLoaded] = useState(true);
+  const [contingencyOpen, setContingencyOpen] = useState(false);
+
+  const dbOverride = getDbConnectionOverride();
+  const isOfflineContingency = isContingencyOfflineMode();
+  const looksLikeQuotaOrOutage = /cota|egress|suspens|exced|indispon|conex|servidor|timeout|falha/i.test(errorMsg);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -165,13 +178,51 @@ export function LoginScreen({
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-4">
+              {(dbOverride || isOfflineContingency) && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border text-xs font-semibold ${
+                    isOfflineContingency
+                      ? "bg-amber-50 border-amber-200 text-amber-900"
+                      : "bg-emerald-50 border-emerald-200 text-emerald-900"
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {isOfflineContingency ? <CloudOff size={14} /> : <Server size={14} />}
+                    <span>
+                      {isOfflineContingency
+                        ? "Modo Contingência Local ativo neste terminal"
+                        : `Banco Contingencial: ${dbOverride?.label || dbOverride?.url}`}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setContingencyOpen(true)}
+                    className="underline font-bold cursor-pointer hover:opacity-80"
+                  >
+                    Configurar
+                  </button>
+                </div>
+              )}
+
               {errorMsg && (
                 <div
                   role="alert"
-                  className="flex items-start gap-2.5 p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs sm:text-sm font-semibold"
+                  className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs sm:text-sm font-semibold space-y-2.5"
                 >
-                  <AlertCircle size={17} className="shrink-0 mt-0.5" />
-                  <span>{errorMsg}</span>
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle size={17} className="shrink-0 mt-0.5" />
+                    <span>{errorMsg}</span>
+                  </div>
+                  {looksLikeQuotaOrOutage && (
+                    <button
+                      type="button"
+                      onClick={() => setContingencyOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold cursor-pointer transition"
+                    >
+                      <Database size={13} />
+                      <span>Abrir Contingência / Trocar Banco Agora</span>
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -261,6 +312,14 @@ export function LoginScreen({
                   <span>Entrar no Ambiente Demo (Sandbox Comercial)</span>
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setContingencyOpen(true)}
+                className="w-full py-2.5 px-4 rounded-[11px] border border-amber-200 bg-amber-50/80 hover:bg-amber-100/80 text-amber-950 font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <Database size={15} className="text-amber-700 shrink-0" />
+                <span>Cota atingida ou falha no servidor? Contingência &amp; Backup</span>
+              </button>
               <div className="relative flex items-center justify-center">
                 <div className="w-full border-t border-slate-200" />
                 <span className="bg-white px-2.5 text-[#0f459e] relative">
@@ -302,6 +361,14 @@ export function LoginScreen({
           </div>
         </footer>
       </div>
+
+      <ContingencyDbModal
+        isOpen={contingencyOpen}
+        onClose={() => setContingencyOpen(false)}
+        onContingencyEnter={onLoginSuccess}
+        onConnectionChanged={() => setErrorMsg("")}
+        currentUserEmail={email}
+      />
     </main>
   );
 }

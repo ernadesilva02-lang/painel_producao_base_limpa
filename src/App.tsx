@@ -48,7 +48,15 @@ import {
   saveFichasTecnicas,
   saveTenantBranding,
   saveSaasTenantsRegistry,
+  invalidateApiMemoryCache,
+  getActiveStorageScope,
 } from "./services/supabaseApi";
+import {
+  exitContingencyOfflineMode,
+  exportCurrentContingencyBundle,
+  getDbConnectionOverride,
+  isContingencyOfflineMode,
+} from "./services/dbConfigService";
 import {
   ACCESS_STORAGE_KEY,
   isDefaultAdminEmail,
@@ -77,6 +85,9 @@ import {
   FlaskConical,
   PackageCheck,
   FileCode2,
+  CloudOff,
+  Download,
+  Server,
 } from "lucide-react";
 import {
   AuthSession,
@@ -89,6 +100,7 @@ import {
 import { LoginScreen } from "./components/LoginScreen";
 
 import { DatabaseMigrationModal } from "./components/DatabaseMigrationModal";
+import { ContingencyDbModal } from "./components/ContingencyDbModal";
 import { TechnicalClosureModal } from "./components/TechnicalClosureModal";
 import { CostAndSuppliesView } from "./components/CostAndSuppliesView";
 import { EstoqueAcabadoView } from "./components/EstoqueAcabadoView";
@@ -182,6 +194,7 @@ export default function App() {
   const [machineFilter, setMachineFilter] = useState("Todas");
   const [newOrderOpen, setNewOrderOpen] = useState(false);
   const [migrationOpen, setMigrationOpen] = useState(false);
+  const [contingencyModalOpen, setContingencyModalOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const [technicalClosureOrder, setTechnicalClosureOrder] = useState<Order | null>(null);
   const [pcpView, setPcpView] = useState<"Aguardando" | "Programadas">("Programadas");
@@ -219,10 +232,11 @@ export default function App() {
 
   const loadedMonthsRef = useRef<Set<string>>(new Set());
   const appliedInitialTabForRef = useRef<string | null>(null);
+  const lastSheetDepsSyncRef = useRef<number>(0);
 
   function getRecentCutoffMonth(): string {
     const now = new Date();
-    const corte = new Date(now.getFullYear(), now.getMonth() - 3, 1);
+    const corte = new Date(now.getFullYear(), now.getMonth() - 2, 1);
     return `${corte.getFullYear()}-${String(corte.getMonth() + 1).padStart(2, "0")}`;
   }
 
@@ -267,7 +281,7 @@ export default function App() {
         }
       }
       const [dataRows, loadedInsumos, dbTenants] = await Promise.all([
-        loadRowsRecentes(3),
+        loadRowsRecentes(2),
         loadInsumos().catch(() => [] as Insumo[]),
         multiActive ? loadPlatformTenantsFromDb() : Promise.resolve([] as SaasTenantRecord[]),
       ]);
@@ -583,13 +597,33 @@ export default function App() {
     }
   }
 
-  function syncSheetDependencies() {
+  function syncSheetDependencies(force = false) {
+    const now = Date.now();
+    if (!force && now - lastSheetDepsSyncRef.current < 5 * 60_000) {
+      return;
+    }
+    lastSheetDepsSyncRef.current = now;
     void loadInsumos().then(list => {
       if (list.length > 0) setInsumosList(list);
     });
     void loadFichasTecnicas().then(list => {
       if (list.length > 0) upsertLocalRow("config:fichas_tecnicas", list);
     });
+  }
+
+  async function handleExportOfflineSnapshot() {
+    const bundle = await exportCurrentContingencyBundle(getActiveStorageScope());
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-");
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `backup_contingencia_forpack_${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setNotice(`Backup JSON baixado (${bundle.app_storage?.length || 0} registros preservados).`);
   }
 
   function openOrderDrawer(order: Order, tab: "resumo" | "ficha" = "resumo", focusSector?: Sector) {
@@ -601,7 +635,7 @@ export default function App() {
     setDrawerTab(resolvedTab);
     setDrawerFocusSector(focusSector || permissions.lockedSector || undefined);
     if (resolvedTab === "ficha" || insumosList.length === 0) {
-      syncSheetDependencies();
+      syncSheetDependencies(insumosList.length === 0);
     }
   }
 
@@ -1436,8 +1470,23 @@ export default function App() {
           })}
         </nav>
         <div className="sidebar-foot">
-          <span className="online-dot" style={isSandboxMode() ? { background: "#f59e0b" } : undefined} />{" "}
-          {isSandboxMode() ? "Modo Demo Sandbox" : "Dados reais conectados"}
+          <span
+            className="online-dot"
+            style={
+              isSandboxMode() || isContingencyOfflineMode()
+                ? { background: "#f59e0b" }
+                : getDbConnectionOverride()
+                ? { background: "#10b981" }
+                : undefined
+            }
+          />{" "}
+          {isSandboxMode()
+            ? "Modo Demo Sandbox"
+            : isContingencyOfflineMode()
+            ? "Contingência Local (Offline)"
+            : getDbConnectionOverride()
+            ? "Banco Contingencial"
+            : "Dados reais conectados"}
           <small>{rows.length ? `${rows.length} registros sincronizados` : "Sincronizando..."}</small>
         </div>
       </aside>
@@ -1469,10 +1518,28 @@ export default function App() {
                   ))}
                 </select>
               )}
-            <button className="secondary" onClick={refresh} disabled={loading}>
+            <button
+              className="secondary"
+              onClick={() => {
+                invalidateApiMemoryCache();
+                void refresh();
+              }}
+              disabled={loading}
+            >
               <RotateCw size={13} className={loading ? "spin" : ""} style={{ marginRight: 6 }} />
               {loading ? "Sincronizando" : "Atualizar dados"}
             </button>
+            {!isSandboxMode() && (permissions.canManageAccess || isContingencyOfflineMode() || Boolean(getDbConnectionOverride())) && (
+              <button
+                type="button"
+                className="secondary inline-flex items-center gap-1.5"
+                onClick={() => setContingencyModalOpen(true)}
+                title="Configurar banco de backup, exportar SQL ou operar em contingência"
+              >
+                <Database size={13} />
+                <span>Banco / Backup</span>
+              </button>
+            )}
             <span className="avatar">{getDisplayInitials(session.user)}</span>
             <div>
               <strong>{session.user.name || session.user.email}</strong>
@@ -1528,9 +1595,66 @@ export default function App() {
           </div>
         )}
 
+        {!isSandboxMode() && isContingencyOfflineMode() && (
+          <div className="bg-amber-50 border-b border-amber-200 px-5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-amber-950 font-semibold">
+              <CloudOff size={15} className="text-amber-700 shrink-0" />
+              <span>
+                <strong>MODO CONTINGÊNCIA LOCAL (OFFLINE):</strong> Apontamentos salvos neste terminal. Exporte o snapshot JSON ao fim do turno.
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleExportOfflineSnapshot()}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs cursor-pointer transition"
+              >
+                <Download size={13} />
+                <span>Exportar Snapshot JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setContingencyModalOpen(true)}
+                className="px-3 py-1 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-950 font-bold text-xs cursor-pointer transition"
+              >
+                Migrar / Trocar Banco
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  exitContingencyOfflineMode();
+                  invalidateApiMemoryCache();
+                  void refresh();
+                }}
+                className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs cursor-pointer transition"
+              >
+                Reconectar ao Servidor
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!isSandboxMode() && !isContingencyOfflineMode() && getDbConnectionOverride() && (
+          <div className="bg-emerald-50 border-b border-emerald-200 px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-emerald-950 font-semibold">
+              <Server size={14} className="text-emerald-700 shrink-0" />
+              <span>
+                <strong>BANCO CONTINGENCIAL ATIVO:</strong> {getDbConnectionOverride()?.label || getDbConnectionOverride()?.url}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setContingencyModalOpen(true)}
+              className="px-3 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 font-bold text-xs cursor-pointer transition"
+            >
+              Gerenciar Conexão / SQL
+            </button>
+          </div>
+        )}
+
         <div className="workspace" key={tenantCtx.activeTenantId || branding.tenantId}>
           {notice && (
-            <div className={`notice ${/^(Pedido|Produção|OP|Ficha|Formulação|Sequência|Cadastro|Máquina|Acessos|Nova revisão|Identidade|Pacote|Modo Demonstração|Empresa|Fábrica)/.test(notice) ? "success" : "failure"}`}>
+            <div className={`notice ${/^(Pedido|Produção|OP|Ficha|Formulação|Sequência|Cadastro|Máquina|Acessos|Nova revisão|Identidade|Pacote|Modo Demonstração|Empresa|Fábrica|Backup|Banco|Conexão|Contingência|Sincronização)/.test(notice) ? "success" : "failure"}`}>
               <span>{notice}</span>
               <button onClick={() => setNotice("")}>×</button>
             </div>
@@ -1540,6 +1664,10 @@ export default function App() {
               <p className="eyebrow">
                 {isSandboxMode()
                   ? `SANDBOX DEMO · ${branding.nomeFantasia}`
+                  : isContingencyOfflineMode()
+                  ? `CONTINGÊNCIA OFFLINE · ${branding.nomeFantasia}`
+                  : getDbConnectionOverride()
+                  ? `BANCO CONTINGENCIAL · ${branding.nomeFantasia}`
                   : `DADOS REAIS · ${branding.nomeFantasia}`}
               </p>
               <h1>
@@ -2211,6 +2339,17 @@ export default function App() {
       <DatabaseMigrationModal
         isOpen={migrationOpen}
         onClose={() => setMigrationOpen(false)}
+      />
+
+      <ContingencyDbModal
+        isOpen={contingencyModalOpen}
+        onClose={() => setContingencyModalOpen(false)}
+        onContingencyEnter={setSession}
+        onConnectionChanged={() => {
+          invalidateApiMemoryCache();
+          void refresh();
+        }}
+        currentUserEmail={session.user.email}
       />
 
       {technicalClosureOrder && (

@@ -10,7 +10,7 @@ import {
   Sector,
 } from "../types/forpack";
 import {
-  SUPABASE_URL,
+  getActiveSupabaseUrl,
   getAuthHeaders,
   loadCustosSetor,
   loadInsumos,
@@ -21,6 +21,11 @@ import {
   getDataSourceFlags,
   tenantFilter,
 } from "./supabaseApi";
+import {
+  isContingencyOfflineMode,
+  readRelationalSnapshot,
+  writeRelationalSnapshot,
+} from "./dbConfigService";
 import { getSandboxDatabase } from "./demoSandbox";
 import { getActiveTenantBranding, getActiveTenantDbId } from "./tenantService";
 import { getOrderFormulationCostPerKg } from "./opTechnicalSheetService";
@@ -448,13 +453,22 @@ export function computeOpFinancial(
 
 // Lê uma tabela inteira em blocos de 1000 (o Supabase corta respostas grandes).
 // Antes, as consultas usavam limit=2000/3000 sem paginar e podiam perder dados sem aviso.
+const finRowCache = new Map<string, { expiresAt: number; data: unknown[] }>();
+
 async function fetchAllRows<T>(path: string): Promise<T[]> {
+  const baseUrl = getActiveSupabaseUrl();
+  const cacheKey = `${baseUrl}::${path}`;
+  const cached = finRowCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data as T[];
+  }
+
   const pageSize = 1000;
   const out: T[] = [];
 
   for (let page = 0; page < 200; page++) {
     const from = page * pageSize;
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+    const res = await fetch(`${baseUrl}/rest/v1/${path}`, {
       headers: getAuthHeaders({
         Range: `${from}-${from + pageSize - 1}`,
         "Range-Unit": "items",
@@ -470,6 +484,7 @@ async function fetchAllRows<T>(path: string): Promise<T[]> {
     if (batch.length < pageSize) break;
   }
 
+  finRowCache.set(cacheKey, { expiresAt: Date.now() + 60_000, data: out });
   return out;
 }
 
@@ -490,14 +505,22 @@ export interface LoadAllOpFinancialsOptions {
 
 async function fetchTenantApontamentosHistorico(): Promise<ApontamentoRaw[]> {
   if (getSandboxDatabase()) return [];
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    return Array.isArray(snap.apontamentos_producao) ? (snap.apontamentos_producao as ApontamentoRaw[]) : [];
+  }
   const basePath =
     "apontamentos_producao?select=id,op_id,setor,maquina_id,qtd_produzida_kg,aparas_kg,picote_kg,horas_trabalhadas,material,cliente,descricao_item,data_producao&order=id.asc";
   const tid = getActiveTenantDbId();
   if (!tid) {
-    return fetchAllRows<ApontamentoRaw>(basePath);
+    const res = await fetchAllRows<ApontamentoRaw>(basePath);
+    writeRelationalSnapshot({ apontamentos_producao: res });
+    return res;
   }
   try {
-    return await fetchAllRows<ApontamentoRaw>(`${basePath}&tenant_id=eq.${encodeURIComponent(tid)}`);
+    const res = await fetchAllRows<ApontamentoRaw>(`${basePath}&tenant_id=eq.${encodeURIComponent(tid)}`);
+    writeRelationalSnapshot({ apontamentos_producao: res });
+    return res;
   } catch (err) {
     // Se apontamentos_producao ainda não recebeu coluna tenant_id no Supabase,
     // preserva o histórico apenas para a fábrica âncora Forpack e isola 100% os demais clientes.
@@ -514,6 +537,7 @@ export async function loadAllOpFinancials(
 ): Promise<LoadAllOpFinancialsResult> {
   const avisos: string[] = [];
   const inSandbox = Boolean(getSandboxDatabase());
+  const inOffline = isContingencyOfflineMode();
   const needOrdersFetch = options.forceFetchStorage || !options.orders;
   const needRecordsFetch = options.forceFetchStorage || !options.records;
   const needMachinesFetch = options.forceFetchStorage || !options.machines;
@@ -531,11 +555,22 @@ export async function loadAllOpFinancials(
   ] = await Promise.all([
     inSandbox
       ? Promise.resolve([] as PedidoOpRaw[])
-      : fetchAllRows<PedidoOpRaw>(`pedidos_op?select=*${tf}&order=id.asc`).catch((err) => {
-          console.error("[financialEngine] pedidos_op:", err);
-          avisos.push("Não foi possível carregar os pedidos (pedidos_op). Os dados abaixo podem estar incompletos.");
-          return [] as PedidoOpRaw[];
-        }),
+      : inOffline
+      ? Promise.resolve(
+          (Array.isArray(readRelationalSnapshot().pedidos_op)
+            ? readRelationalSnapshot().pedidos_op
+            : []) as PedidoOpRaw[]
+        )
+      : fetchAllRows<PedidoOpRaw>(`pedidos_op?select=*${tf}&order=id.asc`)
+          .then((list) => {
+            writeRelationalSnapshot({ pedidos_op: list });
+            return list;
+          })
+          .catch((err) => {
+            console.error("[financialEngine] pedidos_op:", err);
+            avisos.push("Não foi possível carregar os pedidos (pedidos_op). Os dados abaixo podem estar incompletos.");
+            return [] as PedidoOpRaw[];
+          }),
 
     inSandbox
       ? Promise.resolve([] as ApontamentoRaw[])

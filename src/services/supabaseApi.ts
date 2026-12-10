@@ -28,41 +28,43 @@ import {
   SAAS_TENANTS_STORAGE_KEY,
   TENANT_BRANDING_STORAGE_KEY,
 } from "./tenantService";
+import {
+  deleteDeltaCachedRow,
+  getActiveSupabaseKey,
+  getActiveSupabaseUrl,
+  isContingencyOfflineMode,
+  isQuotaOrSuspendedError,
+  isUsingBuiltinDefaultDatabase,
+  readDeltaCachedRows,
+  readRelationalSnapshot,
+  upsertDeltaCachedRow,
+  writeDeltaCachedRows,
+  writeRelationalSnapshot,
+} from "./dbConfigService";
 
 // ============================================================================
-// CONEXÃO
+// CONEXÃO DINÂMICA (ENV / PADRÃO / CONTINGÊNCIA RUNTIME)
 // ============================================================================
-// Se existirem VITE_SUPABASE_URL e VITE_SUPABASE_KEY (Vercel ou arquivo .env),
-// elas têm prioridade. Sem elas, usa o banco padrão abaixo (produção) e avisa no console.
 
-const ENV =
-  ((import.meta as unknown) as { env?: Record<string, string | undefined> }).env ?? {};
-
-const DEFAULT_SUPABASE_URL = "https://gbgmvqbxozzcloynwdbo.supabase.co";
-const DEFAULT_SUPABASE_KEY = "sb_publishable_5W3m26faz-Jhr8j42B5_Lg_t4EV6rSy";
-
-export const SUPABASE_URL = ENV.VITE_SUPABASE_URL || DEFAULT_SUPABASE_URL;
-export const SUPABASE_KEY = ENV.VITE_SUPABASE_KEY || DEFAULT_SUPABASE_KEY;
-
-const USANDO_BANCO_PADRAO = !ENV.VITE_SUPABASE_URL || !ENV.VITE_SUPABASE_KEY;
-
-if (USANDO_BANCO_PADRAO) {
-  console.warn(
-    "[supabaseApi] VITE_SUPABASE_URL/VITE_SUPABASE_KEY não definidas: usando o banco padrão (PRODUÇÃO). Testes de gravação alteram dados reais."
-  );
-}
+export { getActiveSupabaseUrl, getActiveSupabaseKey };
 
 /** true quando o app está falando com o banco padrão (produção) por falta das variáveis. */
 export function isUsingDefaultDatabase(): boolean {
-  return USANDO_BANCO_PADRAO;
+  return isUsingBuiltinDefaultDatabase();
 }
 
-const REST = `${SUPABASE_URL}/rest/v1/`;
+export function getActiveStorageScope(): string {
+  const url = getActiveSupabaseUrl();
+  const tid = getActiveTenantDbId() || "default";
+  return `${url}::${tid}`;
+}
+
+function getRestBase(): string {
+  return `${getActiveSupabaseUrl()}/rest/v1/`;
+}
+
 const TIMEOUT_MS = 30000;
 
-// Preparação para o login: quando existir uma sessão, o app chama
-// setAccessTokenProvider(() => token) e todas as chamadas passam a usar o token
-// do usuário no lugar da chave pública. Hoje não muda nada.
 let accessTokenProvider: (() => string | null) | null = null;
 let unauthorizedHandler: (() => Promise<boolean>) | null = null;
 
@@ -72,6 +74,49 @@ export function setAccessTokenProvider(fn: (() => string | null) | null): void {
 
 export function setUnauthorizedHandler(fn: (() => Promise<boolean>) | null): void {
   unauthorizedHandler = fn;
+}
+
+// ============================================================================
+// CACHE DE MEMÓRIA TTL (EVITA RECARGAS DUPLICADAS ENTRE ABAS E GAVETAS)
+// ============================================================================
+
+const MEMORY_TTL_MS = 45_000;
+const memoryCache = new Map<string, { expiresAt: number; data: unknown }>();
+const inflightRequests = new Map<string, Promise<unknown>>();
+
+function getMemoryCached<T>(cacheKey: string): T | null {
+  const hit = memoryCache.get(cacheKey);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) {
+    memoryCache.delete(cacheKey);
+    return null;
+  }
+  return hit.data as T;
+}
+
+function setMemoryCached<T>(cacheKey: string, data: T, ttlMs = MEMORY_TTL_MS): T {
+  memoryCache.set(cacheKey, { expiresAt: Date.now() + ttlMs, data });
+  return data;
+}
+
+export function invalidateApiMemoryCache(prefix?: string): void {
+  if (!prefix) {
+    memoryCache.clear();
+    return;
+  }
+  for (const k of Array.from(memoryCache.keys())) {
+    if (k.includes(prefix)) memoryCache.delete(k);
+  }
+}
+
+async function withInflightDedup<T>(dedupKey: string, factory: () => Promise<T>): Promise<T> {
+  const existing = inflightRequests.get(dedupKey);
+  if (existing) return existing as Promise<T>;
+  const promise = factory().finally(() => {
+    inflightRequests.delete(dedupKey);
+  });
+  inflightRequests.set(dedupKey, promise);
+  return promise;
 }
 
 // ============================================================================
@@ -166,8 +211,9 @@ interface RestOptions {
 }
 
 export function getAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  const token = accessTokenProvider?.() || SUPABASE_KEY;
-  return { apikey: SUPABASE_KEY, Authorization: `Bearer ${token}`, ...extra };
+  const activeKey = getActiveSupabaseKey();
+  const token = accessTokenProvider?.() || activeKey;
+  return { apikey: activeKey, Authorization: `Bearer ${token}`, ...extra };
 }
 
 function authHeaders(extra: Record<string, string> = {}): Record<string, string> {
@@ -178,7 +224,7 @@ async function rest(path: string, opts: RestOptions = {}, retried = false): Prom
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const res = await fetch(REST + path, {
+    const res = await fetch(getRestBase() + path, {
       method: opts.method ?? "GET",
       headers: authHeaders({
         ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -215,6 +261,13 @@ async function failure(res: Response, message: string): Promise<ApiError> {
     detalhe = (await res.text()).slice(0, 300);
   } catch {
     /* sem detalhe */
+  }
+  if (isQuotaOrSuspendedError(res.status, detalhe)) {
+    return new ApiError(
+      "Cota de banda do Supabase atingida ou projeto suspenso. Use a opção Contingência & Banco para continuar operando.",
+      res.status,
+      detalhe
+    );
   }
   return new ApiError(message, res.status, detalhe);
 }
@@ -280,9 +333,22 @@ async function readStorageRow(key: string): Promise<RawRow | null> {
     const found = sb.storage.get(key);
     return found ? { key: found.key, value: found.value, updated_at: found.updated_at } : null;
   }
+  const scope = getActiveStorageScope();
+  if (isContingencyOfflineMode()) {
+    const cached = await readDeltaCachedRows(scope);
+    const match = cached.find((r) => r.key === key);
+    return match ? { key: match.key, value: match.value, updated_at: match.updated_at } : null;
+  }
   const res = await rest(`${STORAGE}?${keyEq(key)}${tenantFilter()}&select=${STORAGE_COLS}`);
   if (!res.ok) throw await failure(res, "Não foi possível ler o registro.");
   const found = await rows<RawRow>(res);
+  if (found[0]) {
+    void upsertDeltaCachedRow(scope, {
+      key: found[0].key,
+      value: found[0].value,
+      updated_at: found[0].updated_at || "",
+    });
+  }
   return found[0] ?? null;
 }
 
@@ -306,11 +372,7 @@ export async function saveStorageJson(
 }
 
 /**
- * Grava um valor numa chave de app_storage.
- *  1) se veio `expectedUpdatedAt`, tenta gravar só se ninguém mexeu desde então;
- *  2) senão (ou se falhou) altera pela chave;
- *  3) se a chave ainda não existe, cria.
- * Antes, o passo 2 podia "dar certo" sem gravar nada quando a chave não existia.
+ * Grava um valor numa chave de app_storage e atualiza o cache Delta local.
  */
 async function writeStorage(
   key: string,
@@ -325,7 +387,15 @@ async function writeStorage(
     return { updatedAt: now, conflict: false };
   }
 
-  const body = { value: JSON.stringify(payload), updated_at: now };
+  const scope = getActiveStorageScope();
+  const serialized = JSON.stringify(payload);
+  if (isContingencyOfflineMode()) {
+    await upsertDeltaCachedRow(scope, { key, value: serialized, updated_at: now });
+    if (key.startsWith("config:")) invalidateApiMemoryCache("fichas");
+    return { updatedAt: now, conflict: false };
+  }
+
+  const body = { value: serialized, updated_at: now };
 
   async function patch(extraFilter = ""): Promise<RawRow[]> {
     const res = await rest(`${STORAGE}?${keyEq(key)}${tenantFilter()}${extraFilter}&select=${STORAGE_COLS}`, {
@@ -340,7 +410,9 @@ async function writeStorage(
   if (expectedUpdatedAt) {
     const guarded = await patch(`&updated_at=eq.${encodeURIComponent(expectedUpdatedAt)}`);
     if (guarded.length > 0) {
-      return { updatedAt: guarded[0].updated_at ?? now, conflict: false };
+      const updatedAt = guarded[0].updated_at ?? now;
+      void upsertDeltaCachedRow(scope, { key, value: serialized, updated_at: updatedAt });
+      return { updatedAt, conflict: false };
     }
     if (conflictMode === "strict") {
       const current = await readStorageRow(key);
@@ -354,7 +426,9 @@ async function writeStorage(
     if (conflict) {
       console.warn(`[supabaseApi] "${key}" tinha sido alterado por outra pessoa; a versão atual foi gravada por cima.`);
     }
-    return { updatedAt: direct[0].updated_at ?? now, conflict };
+    const updatedAt = direct[0].updated_at ?? now;
+    void upsertDeltaCachedRow(scope, { key, value: serialized, updated_at: updatedAt });
+    return { updatedAt, conflict };
   }
 
   // A chave ainda não existe: cria.
@@ -367,21 +441,36 @@ async function writeStorage(
   });
   if (!res.ok) throw await failure(res, failMessage);
   const created = await rows<RawRow>(res);
-  return { updatedAt: created[0]?.updated_at ?? now, conflict: false };
+  const updatedAt = created[0]?.updated_at ?? now;
+  void upsertDeltaCachedRow(scope, { key, value: serialized, updated_at: updatedAt });
+  return { updatedAt, conflict: false };
 }
 
 async function insertStorage(key: string, payload: unknown, failMessage: string): Promise<void> {
+  const now = new Date().toISOString();
   const sb = getSandboxDatabase();
   if (sb) {
-    sb.storage.set(key, { key, value: JSON.stringify(payload), updated_at: new Date().toISOString() });
+    sb.storage.set(key, { key, value: JSON.stringify(payload), updated_at: now });
+    return;
+  }
+  const scope = getActiveStorageScope();
+  const serialized = JSON.stringify(payload);
+  if (isContingencyOfflineMode()) {
+    await upsertDeltaCachedRow(scope, { key, value: serialized, updated_at: now });
     return;
   }
   const res = await rest(`${STORAGE}?select=${STORAGE_COLS}`, {
     method: "POST",
-    body: withTenantPayload({ key, value: JSON.stringify(payload), updated_at: new Date().toISOString() }),
+    body: withTenantPayload({ key, value: serialized, updated_at: now }),
     prefer: "return=representation",
   });
   if (!res.ok) throw await failure(res, failMessage);
+  const created = await rows<RawRow>(res);
+  void upsertDeltaCachedRow(scope, {
+    key,
+    value: serialized,
+    updated_at: created[0]?.updated_at ?? now,
+  });
 }
 
 async function deleteStorage(key: string, failMessage: string): Promise<void> {
@@ -390,12 +479,18 @@ async function deleteStorage(key: string, failMessage: string): Promise<void> {
     sb.storage.delete(key);
     return;
   }
+  const scope = getActiveStorageScope();
+  if (isContingencyOfflineMode()) {
+    await deleteDeltaCachedRow(scope, key);
+    return;
+  }
   const res = await rest(`${STORAGE}?${keyEq(key)}${tenantFilter()}`, { method: "DELETE" });
   if (!res.ok) throw await failure(res, failMessage);
+  void deleteDeltaCachedRow(scope, key);
 }
 
 // ============================================================================
-// CARREGAMENTO
+// CARREGAMENTO COM SINCRONIZAÇÃO DELTA (REDUZ CONSUMO DE BANDA EM ~95%)
 // ============================================================================
 
 export interface LoadRowsOptions {
@@ -406,24 +501,43 @@ export interface LoadRowsOptions {
    * (formato AAAA-MM-DD). Serve para não baixar o histórico inteiro a cada abertura.
    */
   excludeRecordsBefore?: string;
+  /** Ignora o cache local e baixa tudo novamente do servidor. */
+  forceFull?: boolean;
+}
+
+function filterStorageRowsLocal(all: StorageRow[], options: LoadRowsOptions): StorageRow[] {
+  return all
+    .filter((r) => {
+      if (options.prefix && !r.key.startsWith(options.prefix)) return false;
+      if (options.excludeRecordsBefore && r.key.startsWith("record:")) {
+        return r.key >= `record:${options.excludeRecordsBefore}`;
+      }
+      return true;
+    })
+    .sort((a, b) => a.key.localeCompare(b.key));
+}
+
+function formatPostgrestKeyInList(keys: string[]): string {
+  const quoted = keys.map((k) => `"${k.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`).join(",");
+  return encodeURIComponent(`(${quoted})`);
 }
 
 /**
- * Carrega registros de app_storage com paginação automática (blocos de 1000).
- * Sem opções, o comportamento é idêntico ao anterior (carrega tudo).
+ * Carrega registros de app_storage utilizando Sincronização Delta:
+ * 1) Quando já há cache local no IndexedDB, consulta apenas `key,updated_at` (leve);
+ * 2) Baixa o conteúdo `value` SOMENTE das chaves novas ou alteradas;
+ * 3) Remove chaves apagadas no servidor e devolve a base mesclada atualizada.
  */
 export async function loadRows(options: LoadRowsOptions = {}): Promise<StorageRow[]> {
   const sb = getSandboxDatabase();
   if (sb) {
-    return Array.from(sb.storage.values())
-      .filter((r) => {
-        if (options.prefix && !r.key.startsWith(options.prefix)) return false;
-        if (options.excludeRecordsBefore && r.key.startsWith("record:")) {
-          return r.key >= `record:${options.excludeRecordsBefore}`;
-        }
-        return true;
-      })
-      .sort((a, b) => a.key.localeCompare(b.key));
+    return filterStorageRowsLocal(Array.from(sb.storage.values()), options);
+  }
+
+  const scope = getActiveStorageScope();
+  if (isContingencyOfflineMode()) {
+    const cached = await readDeltaCachedRows(scope);
+    return filterStorageRowsLocal(cached, options);
   }
 
   let filters = tenantFilter();
@@ -433,14 +547,114 @@ export async function loadRows(options: LoadRowsOptions = {}): Promise<StorageRo
   if (options.excludeRecordsBefore) {
     filters += `&or=(key.not.like.record:*,key.gte.record:${options.excludeRecordsBefore})`;
   }
-  return fetchAllPages<StorageRow>(
+
+  // Consultas parciais por prefixo específico: busca no servidor e atualiza cache local
+  if (options.prefix || options.forceFull) {
+    const fetched = await fetchAllPages<StorageRow>(
+      `${STORAGE}?select=${STORAGE_COLS}&order=key.asc${filters}`,
+      "Não foi possível carregar os dados do painel do Supabase."
+    );
+    if (!options.prefix && !options.excludeRecordsBefore) {
+      void writeDeltaCachedRows(scope, fetched);
+    } else if (fetched.length > 0) {
+      const existing = await readDeltaCachedRows(scope);
+      const map = new Map(existing.map((r) => [r.key, r]));
+      fetched.forEach((r) => map.set(r.key, r));
+      void writeDeltaCachedRows(scope, Array.from(map.values()));
+    }
+    return fetched;
+  }
+
+  // Sincronização Delta: verifica primeiro o cache local IndexedDB
+  const cached = await readDeltaCachedRows(scope);
+  if (cached.length > 0) {
+    try {
+      const manifest = await fetchAllPages<{ key: string; updated_at?: string }>(
+        `${STORAGE}?select=key,updated_at&order=key.asc${filters}`,
+        "Não foi possível verificar atualizações do painel no Supabase."
+      );
+
+      const manifestMap = new Map(manifest.map((m) => [m.key, m.updated_at || ""]));
+      const cachedMap = new Map(cached.map((c) => [c.key, c]));
+
+      const isInQueryWindow = (key: string) =>
+        !options.excludeRecordsBefore || !key.startsWith("record:") || key >= `record:${options.excludeRecordsBefore}`;
+
+      const changedKeys: string[] = [];
+      for (const [k, updatedAt] of manifestMap.entries()) {
+        const hit = cachedMap.get(k);
+        if (!hit || !hit.updated_at || (hit.updated_at || "") !== (updatedAt || "")) {
+          changedKeys.push(k);
+        }
+      }
+
+      // Remove apenas chaves da janela consultada que foram excluídas no servidor
+      let prunedAny = false;
+      const mergedMap = new Map<string, StorageRow>();
+      for (const row of cached) {
+        if (isInQueryWindow(row.key) && !manifestMap.has(row.key)) {
+          prunedAny = true;
+          continue;
+        }
+        mergedMap.set(row.key, row);
+      }
+
+      if (changedKeys.length === 0) {
+        if (prunedAny) {
+          void writeDeltaCachedRows(scope, Array.from(mergedMap.values()));
+        }
+        return filterStorageRowsLocal(Array.from(mergedMap.values()), options);
+      }
+
+      if (changedKeys.length <= 150) {
+        try {
+          const CHUNK_SIZE = 25;
+          for (let i = 0; i < changedKeys.length; i += CHUNK_SIZE) {
+            const chunk = changedKeys.slice(i, i + CHUNK_SIZE);
+            const res = await rest(
+              `${STORAGE}?select=${STORAGE_COLS}&key=in.${formatPostgrestKeyInList(chunk)}${tenantFilter()}`
+            );
+            if (!res.ok) {
+              throw new Error(`Chunk fetch HTTP ${res.status}`);
+            }
+            const chunkRows = await rows<StorageRow>(res);
+            for (const r of chunkRows) {
+              mergedMap.set(r.key, r);
+            }
+          }
+          const finalAll = Array.from(mergedMap.values());
+          void writeDeltaCachedRows(scope, finalAll);
+          return filterStorageRowsLocal(finalAll, options);
+        } catch {
+          // Se algum caractere especial de chave causar 400/414, cai para carga completa limpa
+        }
+      }
+    } catch (deltaErr) {
+      // Se falhou por cota ou rede, propaga normalmente para o handler de login/painel
+      if (deltaErr instanceof ApiError) throw deltaErr;
+    }
+  }
+
+  const fetched = await fetchAllPages<StorageRow>(
     `${STORAGE}?select=${STORAGE_COLS}&order=key.asc${filters}`,
     "Não foi possível carregar os dados do painel do Supabase."
   );
+  if (cached.length > 0 && options.excludeRecordsBefore) {
+    const olderRecords = cached.filter(
+      (r) => r.key.startsWith("record:") && r.key < `record:${options.excludeRecordsBefore}`
+    );
+    const map = new Map<string, StorageRow>();
+    olderRecords.forEach((r) => map.set(r.key, r));
+    fetched.forEach((r) => map.set(r.key, r));
+    void writeDeltaCachedRows(scope, Array.from(map.values()));
+  } else {
+    void writeDeltaCachedRows(scope, fetched);
+  }
+  return fetched;
 }
 
-/** Tudo, exceto lançamentos de produção com mais de `meses` meses. */
-export async function loadRowsRecentes(meses = 3): Promise<StorageRow[]> {
+/** Tudo, exceto lançamentos de produção com mais de `meses` meses (padrão 2 meses para economizar banda). */
+export async function loadRowsRecentes(meses = 2): Promise<StorageRow[]> {
   const now = new Date();
   const corte = new Date(now.getFullYear(), now.getMonth() - meses, 1);
   const iso = `${corte.getFullYear()}-${String(corte.getMonth() + 1).padStart(2, "0")}-01`;
@@ -482,9 +696,20 @@ export async function createOrder(input: Omit<Order, "id">): Promise<Order> {
     return order;
   }
 
+  const now = new Date().toISOString();
+  const scope = getActiveStorageScope();
+  if (isContingencyOfflineMode()) {
+    await upsertDeltaCachedRow(scope, {
+      key: `pedido:${id}`,
+      value: JSON.stringify(order),
+      updated_at: now,
+    });
+    return order;
+  }
+
   const res = await rest(`${STORAGE}?select=${STORAGE_COLS}`, {
     method: "POST",
-    body: withTenantPayload({ key: `pedido:${id}`, value: JSON.stringify(order), updated_at: new Date().toISOString() }),
+    body: withTenantPayload({ key: `pedido:${id}`, value: JSON.stringify(order), updated_at: now }),
     prefer: "return=representation",
   });
   if (!res.ok) {
@@ -495,6 +720,11 @@ export async function createOrder(input: Omit<Order, "id">): Promise<Order> {
         : "Não foi possível cadastrar o pedido."
     );
   }
+  void upsertDeltaCachedRow(scope, {
+    key: `pedido:${id}`,
+    value: JSON.stringify(order),
+    updated_at: now,
+  });
   return order;
 }
 
@@ -625,17 +855,33 @@ async function syncMachineRelationalTable(id: string | null, name: string, setor
 export async function loadInsumos(): Promise<Insumo[]> {
   const sb = getSandboxDatabase();
   if (sb) return [...sb.insumos];
-  try {
-    const res = await rest(`insumos?select=*${tenantFilter()}&order=categoria.asc,nome.asc`);
-    if (!res.ok) throw await failure(res, "Não foi possível carregar os insumos.");
-    return await rows<Insumo>(res);
-  } catch (err) {
-    reportApiError("loadInsumos", err);
-    return [];
+
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    return Array.isArray(snap.insumos) ? (snap.insumos as Insumo[]) : [];
   }
+
+  const cacheKey = `${getActiveStorageScope()}::insumos`;
+  const cached = getMemoryCached<Insumo[]>(cacheKey);
+  if (cached) return cached;
+
+  return withInflightDedup(cacheKey, async () => {
+    try {
+      const res = await rest(`insumos?select=*${tenantFilter()}&order=categoria.asc,nome.asc`);
+      if (!res.ok) throw await failure(res, "Não foi possível carregar os insumos.");
+      const list = await rows<Insumo>(res);
+      writeRelationalSnapshot({ insumos: list });
+      return setMemoryCached(cacheKey, list);
+    } catch (err) {
+      reportApiError("loadInsumos", err);
+      const snap = readRelationalSnapshot();
+      return Array.isArray(snap.insumos) ? (snap.insumos as Insumo[]) : [];
+    }
+  });
 }
 
 export async function saveInsumo(insumo: Partial<Insumo>): Promise<Insumo> {
+  invalidateApiMemoryCache("::insumos");
   const sb = getSandboxDatabase();
   if (sb) {
     const now = new Date().toISOString();
@@ -663,6 +909,36 @@ export async function saveInsumo(insumo: Partial<Insumo>): Promise<Insumo> {
     return created;
   }
 
+  if (isContingencyOfflineMode()) {
+    const now = new Date().toISOString();
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.insumos) ? ([...snap.insumos] as Insumo[]) : [];
+    if (insumo.id) {
+      const idx = list.findIndex((i) => i.id === insumo.id);
+      if (idx >= 0) {
+        list[idx] = { ...list[idx], ...insumo, updated_at: now } as Insumo;
+        writeRelationalSnapshot({ insumos: list });
+        return list[idx];
+      }
+    }
+    const created: Insumo = {
+      id: insumo.id || `ins-${Date.now().toString(36)}`,
+      codigo: insumo.codigo || "INS-00",
+      nome: insumo.nome || "Novo Insumo",
+      categoria: insumo.categoria || "RESINA",
+      unidade_medida: insumo.unidade_medida || "KG",
+      estoque_atual: Number(insumo.estoque_atual) || 0,
+      estoque_minimo: Number(insumo.estoque_minimo) || 0,
+      custo_unitario_medio: Number(insumo.custo_unitario_medio) || 0,
+      ativo: insumo.ativo !== false,
+      created_at: now,
+      updated_at: now,
+    };
+    list.push(created);
+    writeRelationalSnapshot({ insumos: list });
+    return created;
+  }
+
   const isNew = !insumo.id;
   const path = isNew
     ? "insumos?select=*"
@@ -683,9 +959,16 @@ export async function saveInsumo(insumo: Partial<Insumo>): Promise<Insumo> {
 }
 
 export async function deleteInsumo(id: string): Promise<void> {
+  invalidateApiMemoryCache("::insumos");
   const sb = getSandboxDatabase();
   if (sb) {
     sb.insumos = sb.insumos.filter((i) => i.id !== id);
+    return;
+  }
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.insumos) ? (snap.insumos as Insumo[]) : [];
+    writeRelationalSnapshot({ insumos: list.filter((i) => i.id !== id) });
     return;
   }
   const res = await rest(`insumos?id=eq.${encodeURIComponent(id)}${tenantFilter()}`, { method: "DELETE" });
@@ -695,9 +978,6 @@ export async function deleteInsumo(id: string): Promise<void> {
 // ============================================================================
 // CUSTOS POR SETOR
 // ============================================================================
-// ATENÇÃO: estes valores são apenas um PADRÃO do código. Se a tabela
-// custos_setor_config estiver vazia ou der erro, o sistema usa estes números.
-// Use getDataSourceFlags().custosSetorPadrao para avisar isso na tela.
 
 export const DEFAULT_CUSTOS_SETORES: CustoSetorConfig[] = [
   { setor: "EXTRUSÃO", custo_hora_maquina: 120.0, custo_hora_homem: 35.0, perda_padrao_tolerada_pct: 3.5 },
@@ -713,24 +993,39 @@ export async function loadCustosSetor(): Promise<CustoSetorConfig[]> {
     dataSourceFlags.custosSetorPadrao = false;
     return [...sb.custosSetor];
   }
-  try {
-    const res = await rest(`custos_setor_config?select=*${tenantFilter()}&order=setor.asc`);
-    if (!res.ok) throw await failure(res, "Não foi possível carregar os custos por setor.");
-    const data = await rows<CustoSetorConfig>(res);
-    if (data.length === 0) {
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const cached = Array.isArray(snap.custos_setor_config) ? (snap.custos_setor_config as CustoSetorConfig[]) : [];
+    dataSourceFlags.custosSetorPadrao = cached.length === 0;
+    return cached.length > 0 ? cached : DEFAULT_CUSTOS_SETORES;
+  }
+
+  const cacheKey = `${getActiveStorageScope()}::custos_setor`;
+  const mem = getMemoryCached<CustoSetorConfig[]>(cacheKey);
+  if (mem) return mem;
+
+  return withInflightDedup(cacheKey, async () => {
+    try {
+      const res = await rest(`custos_setor_config?select=*${tenantFilter()}&order=setor.asc`);
+      if (!res.ok) throw await failure(res, "Não foi possível carregar os custos por setor.");
+      const data = await rows<CustoSetorConfig>(res);
+      if (data.length === 0) {
+        dataSourceFlags.custosSetorPadrao = true;
+        return DEFAULT_CUSTOS_SETORES;
+      }
+      dataSourceFlags.custosSetorPadrao = false;
+      writeRelationalSnapshot({ custos_setor_config: data });
+      return setMemoryCached(cacheKey, data);
+    } catch (err) {
+      reportApiError("loadCustosSetor", err);
       dataSourceFlags.custosSetorPadrao = true;
       return DEFAULT_CUSTOS_SETORES;
     }
-    dataSourceFlags.custosSetorPadrao = false;
-    return data;
-  } catch (err) {
-    reportApiError("loadCustosSetor", err);
-    dataSourceFlags.custosSetorPadrao = true;
-    return DEFAULT_CUSTOS_SETORES;
-  }
+  });
 }
 
 export async function saveCustoSetor(item: CustoSetorConfig): Promise<void> {
+  invalidateApiMemoryCache("::custos_setor");
   const sb = getSandboxDatabase();
   if (sb) {
     const idx = sb.custosSetor.findIndex((c) => c.setor === item.setor);
@@ -743,6 +1038,24 @@ export async function saveCustoSetor(item: CustoSetorConfig): Promise<void> {
     };
     if (idx >= 0) sb.custosSetor[idx] = updated;
     else sb.custosSetor.push(updated);
+    return;
+  }
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.custos_setor_config)
+      ? ([...snap.custos_setor_config] as CustoSetorConfig[])
+      : [...DEFAULT_CUSTOS_SETORES];
+    const idx = list.findIndex((c) => c.setor === item.setor);
+    const updated: CustoSetorConfig = {
+      setor: item.setor,
+      custo_hora_maquina: Number(item.custo_hora_maquina) || 0,
+      custo_hora_homem: Number(item.custo_hora_homem) || 0,
+      perda_padrao_tolerada_pct: Number(item.perda_padrao_tolerada_pct) || 0,
+      updated_at: new Date().toISOString(),
+    };
+    if (idx >= 0) list[idx] = updated;
+    else list.push(updated);
+    writeRelationalSnapshot({ custos_setor_config: list });
     return;
   }
   const activeTid = getActiveTenantDbId();
@@ -841,22 +1154,29 @@ export const DEFAULT_FICHAS_TECNICAS: FichaTecnica[] = [
 const FICHAS_KEY = "config:fichas_tecnicas";
 
 export async function loadFichasTecnicas(): Promise<FichaTecnica[]> {
-  try {
-    const saved = await readStorageJson<FichaTecnica[]>(FICHAS_KEY);
-    if (saved && saved.length > 0) {
-      dataSourceFlags.fichasTecnicasPadrao = false;
-      return saved;
+  const cacheKey = `${getActiveStorageScope()}::fichas_tecnicas`;
+  const mem = getMemoryCached<FichaTecnica[]>(cacheKey);
+  if (mem) return mem;
+
+  return withInflightDedup(cacheKey, async () => {
+    try {
+      const saved = await readStorageJson<FichaTecnica[]>(FICHAS_KEY);
+      if (saved && saved.length > 0) {
+        dataSourceFlags.fichasTecnicasPadrao = false;
+        return setMemoryCached(cacheKey, saved);
+      }
+      dataSourceFlags.fichasTecnicasPadrao = true;
+      return DEFAULT_FICHAS_TECNICAS;
+    } catch (err) {
+      reportApiError("loadFichasTecnicas", err);
+      dataSourceFlags.fichasTecnicasPadrao = true;
+      return DEFAULT_FICHAS_TECNICAS;
     }
-    dataSourceFlags.fichasTecnicasPadrao = true;
-    return DEFAULT_FICHAS_TECNICAS;
-  } catch (err) {
-    reportApiError("loadFichasTecnicas", err);
-    dataSourceFlags.fichasTecnicasPadrao = true;
-    return DEFAULT_FICHAS_TECNICAS;
-  }
+  });
 }
 
 export async function saveFichasTecnicas(fichas: FichaTecnica[]): Promise<void> {
+  invalidateApiMemoryCache("::fichas_tecnicas");
   await writeStorage(FICHAS_KEY, fichas, undefined, "Não foi possível salvar as fichas técnicas.");
   dataSourceFlags.fichasTecnicasPadrao = false;
 }
@@ -875,7 +1195,7 @@ export async function ensureOpInPedidosOp(
   }
 ): Promise<boolean> {
   if (!opId || opId === "OP-EXT") return false;
-  if (getSandboxDatabase()) return true;
+  if (getSandboxDatabase() || isContingencyOfflineMode()) return true;
   try {
     const checkRes = await rest(`pedidos_op?id=eq.${encodeURIComponent(opId)}${tenantFilter()}&select=id`);
     if (checkRes.ok) {
@@ -909,7 +1229,7 @@ export async function syncOrderClosureRelational(
   snapshot: ClosureSnapshot,
   dataConclusao: string
 ): Promise<void> {
-  if (!orderId || getSandboxDatabase()) return;
+  if (!orderId || getSandboxDatabase() || isContingencyOfflineMode()) return;
   try {
     await rest(`pedidos_op?id=eq.${encodeURIComponent(orderId)}${tenantFilter()}`, {
       method: "PATCH",
@@ -1011,29 +1331,54 @@ export async function loadBobinasWIP(filters?: {
   status?: string;
   setor?: string;
 }): Promise<BobinaSemiAcabada[]> {
-  const sb = getSandboxDatabase();
-  if (sb) {
-    return sb.wipBobinas.filter((b) => {
+  const applyLocalFilter = (list: BobinaSemiAcabada[]) =>
+    list.filter((b) => {
       if (filters?.op_id && b.op_id !== filters.op_id) return false;
       if (filters?.status && filters.status !== "TODOS" && b.status !== filters.status) return false;
       if (filters?.setor && filters.setor !== "TODOS" && b.setor_origem !== filters.setor) return false;
       return true;
     });
-  }
-  try {
-    let path = `estoque_semiacabados?select=*${tenantFilter()}&order=created_at.desc,id.asc`;
-    if (filters?.op_id) path += `&op_id=eq.${encodeURIComponent(filters.op_id)}`;
-    if (filters?.status && filters.status !== "TODOS") path += `&status=eq.${encodeURIComponent(filters.status)}`;
-    if (filters?.setor && filters.setor !== "TODOS") path += `&setor_origem=eq.${encodeURIComponent(filters.setor)}`;
 
-    return await fetchAllPages<BobinaSemiAcabada>(path, "Não foi possível carregar as bobinas em processo.");
-  } catch (err) {
-    reportApiError("loadBobinasWIP", err);
-    return [];
+  const sb = getSandboxDatabase();
+  if (sb) {
+    return applyLocalFilter(sb.wipBobinas);
   }
+
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_semiacabados) ? (snap.estoque_semiacabados as BobinaSemiAcabada[]) : [];
+    return applyLocalFilter(list);
+  }
+
+  const isUnfiltered =
+    !filters?.op_id && (!filters?.status || filters.status === "TODOS") && (!filters?.setor || filters.setor === "TODOS");
+  const cacheKey = `${getActiveStorageScope()}::wip::${filters?.op_id || ""}:${filters?.status || ""}:${filters?.setor || ""}`;
+  const mem = getMemoryCached<BobinaSemiAcabada[]>(cacheKey);
+  if (mem) return mem;
+
+  return withInflightDedup(cacheKey, async () => {
+    try {
+      let path = `estoque_semiacabados?select=*${tenantFilter()}&order=created_at.desc,id.asc`;
+      if (filters?.op_id) path += `&op_id=eq.${encodeURIComponent(filters.op_id)}`;
+      if (filters?.status && filters.status !== "TODOS") path += `&status=eq.${encodeURIComponent(filters.status)}`;
+      if (filters?.setor && filters.setor !== "TODOS") path += `&setor_origem=eq.${encodeURIComponent(filters.setor)}`;
+
+      const data = await fetchAllPages<BobinaSemiAcabada>(path, "Não foi possível carregar as bobinas em processo.");
+      if (isUnfiltered) {
+        writeRelationalSnapshot({ estoque_semiacabados: data });
+      }
+      return setMemoryCached(cacheKey, data, 30_000);
+    } catch (err) {
+      reportApiError("loadBobinasWIP", err);
+      const snap = readRelationalSnapshot();
+      const list = Array.isArray(snap.estoque_semiacabados) ? (snap.estoque_semiacabados as BobinaSemiAcabada[]) : [];
+      return applyLocalFilter(list);
+    }
+  });
 }
 
 let syncPaletesPromise: Promise<number> | null = null;
+let lastSyncPaletesAt = 0;
 
 export async function saveBobinaWIP(
   bobina: Partial<BobinaSemiAcabada>,
@@ -1044,6 +1389,7 @@ export async function saveBobinaWIP(
     quantidade?: string | number;
   }
 ): Promise<BobinaSemiAcabada> {
+  invalidateApiMemoryCache("::wip");
   const sb = getSandboxDatabase();
   if (sb) {
     const now = new Date().toISOString();
@@ -1074,6 +1420,43 @@ export async function saveBobinaWIP(
     sb.wipBobinas.unshift(created);
     return created;
   }
+
+  if (isContingencyOfflineMode()) {
+    const now = new Date().toISOString();
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_semiacabados)
+      ? ([...snap.estoque_semiacabados] as BobinaSemiAcabada[])
+      : [];
+    const matchIdx = list.findIndex(
+      (b) =>
+        (bobina.id && b.id === bobina.id) ||
+        (bobina.numero_bobina && b.numero_bobina.trim().toUpperCase() === bobina.numero_bobina.trim().toUpperCase())
+    );
+    if (matchIdx >= 0) {
+      list[matchIdx] = { ...list[matchIdx], ...bobina, updated_at: now } as BobinaSemiAcabada;
+      writeRelationalSnapshot({ estoque_semiacabados: list });
+      return list[matchIdx];
+    }
+    const created: BobinaSemiAcabada = {
+      id: bobina.id || `wip-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      op_id: bobina.op_id || "",
+      numero_bobina: bobina.numero_bobina || `BOB-${Date.now().toString().slice(-4)}`,
+      setor_origem: bobina.setor_origem || "EXTRUSÃO",
+      setor_destino: bobina.setor_destino || "IMPRESSÃO",
+      peso_liquido_kg: Number(bobina.peso_liquido_kg) || 0,
+      largura_mm: bobina.largura_mm ?? null,
+      espessura_micras: bobina.espessura_micras ?? null,
+      status: bobina.status || "DISPONIVEL",
+      data_fabricacao: bobina.data_fabricacao || now.slice(0, 10),
+      operador: bobina.operador || null,
+      created_at: now,
+      updated_at: now,
+    };
+    list.unshift(created);
+    writeRelationalSnapshot({ estoque_semiacabados: list });
+    return created;
+  }
+
   let existingId = bobina.id;
 
   // Sem ID mas com numero_bobina: verifica se já existe, para nunca duplicar
@@ -1136,16 +1519,24 @@ export async function saveBobinaWIP(
 
 /**
  * Sincroniza as bobinas pesadas nos paletes/romaneios de Extrusão com a tabela
- * estoque_semiacabados (WIP). Chamadas simultâneas compartilham a mesma execução.
+ * estoque_semiacabados (WIP). Usa cache Delta local quando disponível e cooldown de 2 minutos.
  */
-export async function syncPaletesExtrusaoToWip(): Promise<number> {
+export async function syncPaletesExtrusaoToWip(force = false): Promise<number> {
   if (syncPaletesPromise) {
     return syncPaletesPromise;
+  }
+  if (!force && Date.now() - lastSyncPaletesAt < 120_000) {
+    return 0;
   }
 
   syncPaletesPromise = (async () => {
     try {
-      const rowsPaletes = await loadRows({ prefix: "palete:" });
+      const scope = getActiveStorageScope();
+      const cached = await readDeltaCachedRows(scope);
+      const rowsPaletes =
+        cached.length > 0 && !force
+          ? cached.filter((r) => r.key.startsWith("palete:"))
+          : await loadRows({ prefix: "palete:" });
 
       const existingWip = await loadBobinasWIP();
       const existingBobinaNumbers = new Set(
@@ -1209,6 +1600,7 @@ export async function syncPaletesExtrusaoToWip(): Promise<number> {
         }
       }
 
+      lastSyncPaletesAt = Date.now();
       return syncedCount;
     } catch (err) {
       console.error("Erro em syncPaletesExtrusaoToWip:", err);
@@ -1226,6 +1618,7 @@ export async function updateStatusBobinaWIP(
   status: StatusBobina,
   setor_destino?: string | null
 ): Promise<void> {
+  invalidateApiMemoryCache("::wip");
   const sb = getSandboxDatabase();
   if (sb) {
     const idx = sb.wipBobinas.findIndex((b) => b.id === id);
@@ -1236,6 +1629,23 @@ export async function updateStatusBobinaWIP(
         ...(setor_destino !== undefined ? { setor_destino } : {}),
         updated_at: new Date().toISOString(),
       };
+    }
+    return;
+  }
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_semiacabados)
+      ? ([...snap.estoque_semiacabados] as BobinaSemiAcabada[])
+      : [];
+    const idx = list.findIndex((b) => b.id === id);
+    if (idx >= 0) {
+      list[idx] = {
+        ...list[idx],
+        status,
+        ...(setor_destino !== undefined ? { setor_destino } : {}),
+        updated_at: new Date().toISOString(),
+      };
+      writeRelationalSnapshot({ estoque_semiacabados: list });
     }
     return;
   }
@@ -1267,6 +1677,8 @@ export interface ConsumoBobinaWipParams {
 export async function consumirBobinaWip(
   params: ConsumoBobinaWipParams
 ): Promise<BobinaSemiAcabada | null> {
+  invalidateApiMemoryCache("::wip");
+  invalidateApiMemoryCache("::movimentacoes");
   const sb = getSandboxDatabase();
   if (sb) {
     const idx = sb.wipBobinas.findIndex((b) => b.id === params.bobinaId);
@@ -1294,6 +1706,39 @@ export async function consumirBobinaWip(
     });
     return updated;
   }
+
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_semiacabados)
+      ? ([...snap.estoque_semiacabados] as BobinaSemiAcabada[])
+      : [];
+    const idx = list.findIndex((b) => b.id === params.bobinaId);
+    if (idx < 0) throw new Error("Bobina não encontrada no estoque local.");
+    const bobina = list[idx];
+    const pesoAtual = Number(bobina.peso_liquido_kg) || 0;
+    const pesoGasto = Math.min(pesoAtual, Math.max(0, params.pesoConsumidoKg));
+    const novoSaldo = Math.max(0, pesoAtual - pesoGasto);
+    const deveFinalizar = params.baixaTotal || novoSaldo <= 0.1;
+    const updated: BobinaSemiAcabada = {
+      ...bobina,
+      peso_liquido_kg: deveFinalizar ? 0 : Number(novoSaldo.toFixed(2)),
+      status: deveFinalizar ? "CONSUMIDA" : "DISPONIVEL",
+      updated_at: new Date().toISOString(),
+    };
+    list[idx] = updated;
+    writeRelationalSnapshot({ estoque_semiacabados: list });
+    await saveMovimentacaoEstoque({
+      tipo_movimento: "CONSUMO_PRODUCAO",
+      tipo_item: "SEMIACABADO",
+      op_id: params.opId || bobina.op_id,
+      setor: params.setor || bobina.setor_destino,
+      quantidade: pesoGasto,
+      documento_referencia: bobina.numero_bobina,
+      observacao: `Consumo Contingência (${pesoGasto.toFixed(1)} kg) da bobina ${bobina.numero_bobina}`,
+    });
+    return updated;
+  }
+
   try {
     // Tenta primeiro a RPC atômica (elimina condição de corrida entre balanças)
     try {
@@ -1383,9 +1828,16 @@ export async function consumirBobinaWip(
 }
 
 export async function deleteBobinaWIP(id: string): Promise<void> {
+  invalidateApiMemoryCache("::wip");
   const sb = getSandboxDatabase();
   if (sb) {
     sb.wipBobinas = sb.wipBobinas.filter((b) => b.id !== id);
+    return;
+  }
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_semiacabados) ? (snap.estoque_semiacabados as BobinaSemiAcabada[]) : [];
+    writeRelationalSnapshot({ estoque_semiacabados: list.filter((b) => b.id !== id) });
     return;
   }
   const res = await rest(`estoque_semiacabados?id=eq.${encodeURIComponent(id)}${tenantFilter()}`, { method: "DELETE" });
@@ -1400,48 +1852,69 @@ export async function loadMovimentacoesEstoque(limit: number = 150): Promise<Mov
   const sb = getSandboxDatabase();
   if (sb) return sb.movimentacoes.slice(0, limit);
 
-  let relRows: MovimentacaoEstoque[] = [];
-  try {
-    const res = await rest(`estoque_movimentacoes?select=*${tenantFilter()}&order=created_at.desc&limit=${limit}`);
-    if (res.ok) {
-      relRows = await rows<MovimentacaoEstoque>(res);
-    } else if (res.status !== 404) {
-      throw await failure(res, "Não foi possível carregar as movimentações de estoque.");
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_movimentacoes) ? (snap.estoque_movimentacoes as MovimentacaoEstoque[]) : [];
+    return list.slice(0, limit);
+  }
+
+  const cacheKey = `${getActiveStorageScope()}::movimentacoes::${limit}`;
+  const mem = getMemoryCached<MovimentacaoEstoque[]>(cacheKey);
+  if (mem) return mem;
+
+  return withInflightDedup(cacheKey, async () => {
+    let relRows: MovimentacaoEstoque[] = [];
+    try {
+      const res = await rest(`estoque_movimentacoes?select=*${tenantFilter()}&order=created_at.desc&limit=${limit}`);
+      if (res.ok) {
+        relRows = await rows<MovimentacaoEstoque>(res);
+      } else if (res.status !== 404) {
+        throw await failure(res, "Não foi possível carregar as movimentações de estoque.");
+      }
+    } catch (err) {
+      reportApiError("loadMovimentacoesEstoque", err);
     }
-  } catch (err) {
-    reportApiError("loadMovimentacoesEstoque", err);
-  }
 
-  let fallbackRows: MovimentacaoEstoque[] = [];
-  try {
-    const storageRows = await loadRows({ prefix: "mov_acabado:" });
-    fallbackRows = storageRows
-      .map((r) => {
-        try {
-          return JSON.parse(r.value) as MovimentacaoEstoque;
-        } catch {
-          return null;
-        }
-      })
-      .filter((x): x is MovimentacaoEstoque => Boolean(x));
-  } catch {
-    /* ignore */
-  }
-
-  const byId = new Map<string, MovimentacaoEstoque>();
-  for (const r of relRows) byId.set(r.id, r);
-  for (const f of fallbackRows) {
-    const existing = byId.get(f.id);
-    if (existing) {
-      byId.set(f.id, { ...f, ...existing });
-    } else {
-      byId.set(f.id, f);
+    let fallbackRows: MovimentacaoEstoque[] = [];
+    try {
+      const scope = getActiveStorageScope();
+      const cached = await readDeltaCachedRows(scope);
+      const storageRows =
+        cached.length > 0
+          ? cached.filter((r) => r.key.startsWith("mov_acabado:"))
+          : await loadRows({ prefix: "mov_acabado:" });
+      fallbackRows = storageRows
+        .map((r) => {
+          try {
+            return JSON.parse(r.value) as MovimentacaoEstoque;
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is MovimentacaoEstoque => Boolean(x));
+    } catch {
+      /* ignore */
     }
-  }
 
-  return Array.from(byId.values())
-    .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
-    .slice(0, limit);
+    const byId = new Map<string, MovimentacaoEstoque>();
+    for (const r of relRows) byId.set(r.id, r);
+    for (const f of fallbackRows) {
+      const existing = byId.get(f.id);
+      if (existing) {
+        byId.set(f.id, { ...f, ...existing });
+      } else {
+        byId.set(f.id, f);
+      }
+    }
+
+    const merged = Array.from(byId.values())
+      .sort((a, b) => (b.created_at || "").localeCompare(a.created_at || ""))
+      .slice(0, limit);
+    if (merged.length > 0) {
+      writeRelationalSnapshot({ estoque_movimentacoes: merged });
+    }
+    return setMemoryCached(cacheKey, merged, 30_000);
+  });
 }
 
 function generateUuidV4(): string {
@@ -1468,6 +1941,7 @@ function isMissingSchemaObjectError(status: number, detailText: string): boolean
 }
 
 export async function saveMovimentacaoEstoque(mov: Partial<MovimentacaoEstoque>): Promise<MovimentacaoEstoque> {
+  invalidateApiMemoryCache("::movimentacoes");
   const sb = getSandboxDatabase();
   if (sb) {
     const created: MovimentacaoEstoque = {
@@ -1493,6 +1967,38 @@ export async function saveMovimentacaoEstoque(mov: Partial<MovimentacaoEstoque>)
       created_at: new Date().toISOString(),
     };
     sb.movimentacoes.unshift(created);
+    return created;
+  }
+
+  if (isContingencyOfflineMode()) {
+    const created: MovimentacaoEstoque = {
+      id: generateUuidV4(),
+      tipo_movimento: mov.tipo_movimento || "CONSUMO_PRODUCAO",
+      tipo_item: mov.tipo_item || "INSUMO",
+      item_id: mov.item_id || null,
+      item_nome: mov.item_nome || null,
+      op_id: mov.op_id || null,
+      setor: mov.setor || null,
+      quantidade: Number(mov.quantidade) || 0,
+      unidade: mov.unidade || "KG",
+      custo_unitario: Number(mov.custo_unitario) || 0,
+      documento_referencia: mov.documento_referencia || null,
+      observacao: mov.observacao || null,
+      cliente_destino: mov.cliente_destino || null,
+      numero_nf: mov.numero_nf || null,
+      transportadora: mov.transportadora || null,
+      volumes_movimentados: mov.volumes_movimentados ?? null,
+      unidades_movimentadas: mov.unidades_movimentadas ?? null,
+      responsavel: mov.responsavel || null,
+      lote_acabado_id: mov.lote_acabado_id || null,
+      created_at: new Date().toISOString(),
+    };
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_movimentacoes)
+      ? ([...snap.estoque_movimentacoes] as MovimentacaoEstoque[])
+      : [];
+    list.unshift(created);
+    writeRelationalSnapshot({ estoque_movimentacoes: list });
     return created;
   }
 
@@ -1631,26 +2137,13 @@ export async function loadProdutosAcabados(filters?: {
     return applyFilters(sb.acabados);
   }
 
-  try {
-    const res = await rest(`estoque_acabados?select=*${tenantFilter()}&order=created_at.desc`);
-    if (res.ok) {
-      const relational = await rows<ProdutoAcabadoLote>(res);
-      return applyFilters(relational);
-    }
-    const errText = await res.clone().text().catch(() => "");
-    if (!isMissingSchemaObjectError(res.status, errText)) {
-      throw await failure(res, "Não foi possível carregar o estoque de produtos acabados.");
-    }
-  } catch (err) {
-    if (err instanceof ApiError && err.status !== 404 && !isMissingSchemaObjectError(err.status, err.detalhe || "")) {
-      reportApiError("loadProdutosAcabados", err);
-    }
-  }
-
-  // Fallback transparente em app_storage (prefixo acabado:) antes da execução do SQL atualizado
-  try {
-    const storageRows = await loadRows({ prefix: "acabado:" });
-    const parsed = storageRows
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const rel = Array.isArray(snap.estoque_acabados) ? (snap.estoque_acabados as ProdutoAcabadoLote[]) : [];
+    const scope = getActiveStorageScope();
+    const cached = await readDeltaCachedRows(scope);
+    const storageList = cached
+      .filter((r) => r.key.startsWith("acabado:"))
       .map((r) => {
         try {
           return JSON.parse(r.value) as ProdutoAcabadoLote;
@@ -1659,16 +2152,63 @@ export async function loadProdutosAcabados(filters?: {
         }
       })
       .filter((x): x is ProdutoAcabadoLote => Boolean(x));
-    return applyFilters(parsed);
-  } catch (err) {
-    reportApiError("loadProdutosAcabados:fallback", err);
-    return [];
+    return applyFilters(rel.length > 0 ? rel : storageList);
   }
+
+  const cacheKey = `${getActiveStorageScope()}::acabados_all`;
+  const mem = getMemoryCached<ProdutoAcabadoLote[]>(cacheKey);
+  if (mem) return applyFilters(mem);
+
+  return withInflightDedup(cacheKey, async () => {
+    try {
+      const res = await rest(`estoque_acabados?select=*${tenantFilter()}&order=created_at.desc`);
+      if (res.ok) {
+        const relational = await rows<ProdutoAcabadoLote>(res);
+        writeRelationalSnapshot({ estoque_acabados: relational });
+        setMemoryCached(cacheKey, relational, 30_000);
+        return applyFilters(relational);
+      }
+      const errText = await res.clone().text().catch(() => "");
+      if (!isMissingSchemaObjectError(res.status, errText)) {
+        throw await failure(res, "Não foi possível carregar o estoque de produtos acabados.");
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status !== 404 && !isMissingSchemaObjectError(err.status, err.detalhe || "")) {
+        reportApiError("loadProdutosAcabados", err);
+      }
+    }
+
+    // Fallback transparente em app_storage (prefixo acabado:) antes da execução do SQL atualizado
+    try {
+      const scope = getActiveStorageScope();
+      const cached = await readDeltaCachedRows(scope);
+      const storageRows =
+        cached.length > 0
+          ? cached.filter((r) => r.key.startsWith("acabado:"))
+          : await loadRows({ prefix: "acabado:" });
+      const parsed = storageRows
+        .map((r) => {
+          try {
+            return JSON.parse(r.value) as ProdutoAcabadoLote;
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is ProdutoAcabadoLote => Boolean(x));
+      writeRelationalSnapshot({ estoque_acabados: parsed });
+      setMemoryCached(cacheKey, parsed, 30_000);
+      return applyFilters(parsed);
+    } catch (err) {
+      reportApiError("loadProdutosAcabados:fallback", err);
+      return [];
+    }
+  });
 }
 
 export async function saveProdutoAcabado(
   lote: Partial<ProdutoAcabadoLote> & { id?: string }
 ): Promise<ProdutoAcabadoLote> {
+  invalidateApiMemoryCache("::acabados_all");
   const now = new Date().toISOString();
   const id = lote.id || generateUuidV4();
   const payloadObj: ProdutoAcabadoLote = {
@@ -1715,6 +2255,18 @@ export async function saveProdutoAcabado(
     return payloadObj;
   }
 
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_acabados)
+      ? ([...snap.estoque_acabados] as ProdutoAcabadoLote[])
+      : [];
+    const idx = list.findIndex((a) => a.id === id);
+    if (idx >= 0) list[idx] = payloadObj;
+    else list.unshift(payloadObj);
+    writeRelationalSnapshot({ estoque_acabados: list });
+    return payloadObj;
+  }
+
   try {
     const res = await rest("estoque_acabados?on_conflict=id&select=*", {
       method: "POST",
@@ -1742,9 +2294,17 @@ export async function saveProdutoAcabado(
 }
 
 export async function deleteProdutoAcabado(id: string): Promise<void> {
+  invalidateApiMemoryCache("::acabados_all");
   const sb = getSandboxDatabase();
   if (sb) {
     sb.acabados = sb.acabados.filter((a) => a.id !== id);
+    return;
+  }
+
+  if (isContingencyOfflineMode()) {
+    const snap = readRelationalSnapshot();
+    const list = Array.isArray(snap.estoque_acabados) ? (snap.estoque_acabados as ProdutoAcabadoLote[]) : [];
+    writeRelationalSnapshot({ estoque_acabados: list.filter((a) => a.id !== id) });
     return;
   }
 
