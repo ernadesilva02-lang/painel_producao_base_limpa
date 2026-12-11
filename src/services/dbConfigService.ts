@@ -78,13 +78,13 @@ export function getActiveSupabaseKey(): string {
   const override = getDbConnectionOverride();
   if (override?.key) return override.key;
   const env = getEnvVars();
-  return env.VITE_SUPABASE_KEY || BUILTIN_DEFAULT_SUPABASE_KEY;
+  return env.VITE_SUPABASE_KEY || env.VITE_SUPABASE_ANON_KEY || BUILTIN_DEFAULT_SUPABASE_KEY;
 }
 
 export function isUsingBuiltinDefaultDatabase(): boolean {
   if (getDbConnectionOverride()) return false;
   const env = getEnvVars();
-  return !env.VITE_SUPABASE_URL || !env.VITE_SUPABASE_KEY;
+  return !env.VITE_SUPABASE_URL || !(env.VITE_SUPABASE_KEY || env.VITE_SUPABASE_ANON_KEY);
 }
 
 export function getContingencyOfflineSession(): ContingencyOfflineSession | null {
@@ -292,6 +292,10 @@ export async function clearDeltaCache(tenantScope?: string): Promise<void> {
 const RELATIONAL_SNAPSHOT_KEY = "forpack_contingency_relational_v1";
 
 export interface ContingencyRelationalBundle {
+  multiTenant?: boolean;
+  tenants?: unknown[];
+  tenant_members?: unknown[];
+  tenant_subscriptions?: unknown[];
   insumos?: unknown[];
   maquinas?: unknown[];
   custos_setor_config?: unknown[];
@@ -300,7 +304,7 @@ export interface ContingencyRelationalBundle {
   estoque_semiacabados?: unknown[];
   estoque_acabados?: unknown[];
   estoque_movimentacoes?: unknown[];
-  app_storage?: StorageRow[];
+  app_storage?: Array<StorageRow & { tenant_id?: string }>;
   exportedAt?: string;
 }
 
@@ -390,9 +394,7 @@ export async function exportCurrentContingencyBundle(tenantScope = "default"): P
 }
 
 export const SQL_EMERGENCY_EXPORT_QUERY = `-- ============================================================================
--- SCRIPT DE BACKUP EMERGENCIAL (EXECUTAR NO SQL EDITOR DO SUPABASE ATUAL)
--- Como o Painel de Controle continua acessível mesmo com cota de saída atingida,
--- rode este SQL no SQL Editor e copie/baixe o JSON retornado.
+-- SCRIPT DE BACKUP EMERGENCIAL - EMPRESA ÚNICA (EXECUTAR NO SQL EDITOR ATUAL)
 -- ============================================================================
 SELECT json_build_object(
   'exportedAt', NOW(),
@@ -405,8 +407,398 @@ SELECT json_build_object(
   'estoque_movimentacoes', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.estoque_movimentacoes t), '[]'::json)
 ) AS backup_completo_json;`;
 
+export const SQL_MULTI_TENANT_EXPORT_QUERY = `-- ============================================================================
+-- SCRIPT DE BACKUP MULTI-EMPRESA / SAAS (EXECUTAR NO SQL EDITOR DO BANCO ANTIGO)
+-- Preserva tenants, membros e o tenant_id de cada registro para NÃO misturar empresas.
+-- ============================================================================
+SELECT json_build_object(
+  'exportedAt', NOW(),
+  'multiTenant', true,
+  'tenants', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.tenants t), '[]'::json),
+  'tenant_members', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.tenant_members t), '[]'::json),
+  'tenant_subscriptions', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.tenant_subscriptions t), '[]'::json),
+  'app_storage', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.app_storage t), '[]'::json),
+  'insumos', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.insumos t), '[]'::json),
+  'maquinas', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.maquinas t), '[]'::json),
+  'custos_setor_config', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.custos_setor_config t), '[]'::json),
+  'estoque_semiacabados', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.estoque_semiacabados t), '[]'::json),
+  'estoque_acabados', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.estoque_acabados t), '[]'::json),
+  'estoque_movimentacoes', COALESCE((SELECT json_agg(row_to_json(t)) FROM public.estoque_movimentacoes t), '[]'::json)
+) AS backup_completo_json;`;
+
+export const SQL_MULTI_TENANT_RESET_AND_DDL = `-- ============================================================================
+-- ESTRUTURA MULTI-EMPRESA (SAAS) PARA O NOVO SUPABASE DE CONTINGÊNCIA
+-- ATENÇÃO: Limpa dados misturados anteriores e recria as tabelas com isolamento
+-- estrito por tenant_id + chave composta + RLS por empresa.
+-- Rode no SQL Editor do NOVO projeto Supabase ANTES de restaurar as partes SQL.
+-- ============================================================================
+BEGIN;
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+DROP TABLE IF EXISTS
+  public.estoque_movimentacoes,
+  public.estoque_acabados,
+  public.estoque_semiacabados,
+  public.apontamentos_producao,
+  public.pedidos_op,
+  public.cadastros_apoio,
+  public.custos_setor_config,
+  public.insumos,
+  public.maquinas,
+  public.app_storage,
+  public.tenant_subscriptions,
+  public.tenant_members,
+  public.tenants
+CASCADE;
+
+CREATE TABLE public.tenants (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  slug TEXT NOT NULL UNIQUE,
+  nome_fantasia TEXT NOT NULL,
+  razao_social TEXT,
+  cnpj TEXT,
+  endereco TEXT,
+  cidade_uf TEXT,
+  logo_url TEXT,
+  cor_primaria TEXT NOT NULL DEFAULT '#1d68f2',
+  marca_etiqueta TEXT NOT NULL DEFAULT 'PLANTA',
+  plano_id TEXT NOT NULL DEFAULT 'PROFISSIONAL',
+  status_assinatura TEXT NOT NULL DEFAULT 'ATIVO',
+  max_maquinas INTEGER NOT NULL DEFAULT 15,
+  max_usuarios INTEGER NOT NULL DEFAULT 30,
+  trial_ate TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE public.tenant_members (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE,
+  user_id UUID REFERENCES auth.users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  nome TEXT,
+  role TEXT NOT NULL CHECK (role IN ('ADMIN', 'PCP', 'EXPEDICAO', 'SETOR')),
+  setor_permitido TEXT,
+  ativo BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (tenant_id, email)
+);
+
+CREATE TABLE public.tenant_subscriptions (
+  tenant_id UUID PRIMARY KEY REFERENCES public.tenants(id) ON DELETE CASCADE,
+  gateway_provider TEXT,
+  gateway_customer_id TEXT,
+  gateway_subscription_id TEXT,
+  valor_mensal NUMERIC(12,2) NOT NULL DEFAULT 0,
+  proximo_vencimento DATE,
+  ultimo_pagamento_em TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE OR REPLACE FUNCTION public.sync_tenant_member_user_id()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+BEGIN
+  NEW.email := lower(trim(NEW.email));
+  IF NEW.user_id IS NULL AND NEW.email IS NOT NULL THEN
+    SELECT id INTO NEW.user_id FROM auth.users WHERE lower(email) = NEW.email LIMIT 1;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_sync_tenant_member_user_id
+  BEFORE INSERT OR UPDATE ON public.tenant_members
+  FOR EACH ROW
+  EXECUTE FUNCTION public.sync_tenant_member_user_id();
+
+CREATE OR REPLACE FUNCTION public.current_tenant_ids()
+RETURNS SETOF UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+  SELECT tm.tenant_id
+  FROM public.tenant_members tm
+  JOIN public.tenants t ON t.id = tm.tenant_id
+  WHERE tm.ativo = TRUE
+    AND t.status_assinatura IN ('ATIVO', 'TRIAL')
+    AND (tm.user_id = auth.uid() OR lower(tm.email) = lower(coalesce(auth.jwt() ->> 'email', '')));
+$$;
+
+CREATE OR REPLACE FUNCTION public.default_current_tenant_id()
+RETURNS UUID
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT public.current_tenant_ids() LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.is_tenant_admin(p_tenant_id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public, auth
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.tenant_members tm
+    WHERE tm.tenant_id = p_tenant_id
+      AND tm.ativo = TRUE
+      AND tm.role = 'ADMIN'
+      AND (tm.user_id = auth.uid() OR lower(tm.email) = lower(coalesce(auth.jwt() ->> 'email', '')))
+  );
+$$;
+
+CREATE TABLE public.app_storage (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (tenant_id, key)
+);
+
+CREATE TABLE public.maquinas (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id TEXT NOT NULL,
+  nome TEXT NOT NULL,
+  setor TEXT NOT NULL,
+  ativa BOOLEAN DEFAULT true,
+  custo_hora_padrao NUMERIC(10,2) DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (tenant_id, id)
+);
+
+CREATE TABLE public.pedidos_op (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id TEXT PRIMARY KEY,
+  numero_op TEXT,
+  numero_pedido TEXT,
+  data_emissao DATE,
+  cliente TEXT NOT NULL,
+  descricao_item TEXT NOT NULL,
+  quantidade_planejada_kg NUMERIC(12,2) NOT NULL DEFAULT 0,
+  categoria_produto TEXT,
+  status_producao TEXT DEFAULT 'AGUARDANDO PROGRAMAÇÃO',
+  material TEXT,
+  observacao TEXT,
+  maquina_id TEXT,
+  prioridade INTEGER DEFAULT 0,
+  ordem_fila INTEGER,
+  data_conclusao TIMESTAMPTZ,
+  tipo_prazo TEXT,
+  data_chegada_cliche DATE,
+  fechamento JSONB,
+  historico_status JSONB,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE public.apontamentos_producao (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id TEXT PRIMARY KEY,
+  op_id TEXT,
+  maquina_id TEXT,
+  setor TEXT,
+  data_producao DATE NOT NULL,
+  turno TEXT,
+  operador TEXT,
+  qtd_produzida_kg NUMERIC(12,2) NOT NULL DEFAULT 0,
+  aparas_kg NUMERIC(12,2) DEFAULT 0,
+  picote_kg NUMERIC(12,2) DEFAULT 0,
+  horas_trabalhadas NUMERIC(6,2) DEFAULT 0,
+  material TEXT,
+  descricao_item TEXT,
+  cliente TEXT,
+  legacy_key TEXT,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE public.insumos (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  codigo TEXT,
+  nome TEXT NOT NULL,
+  categoria TEXT NOT NULL,
+  unidade_medida TEXT DEFAULT 'KG',
+  estoque_atual NUMERIC(12,2) NOT NULL DEFAULT 0,
+  estoque_minimo NUMERIC(12,2) DEFAULT 0,
+  custo_unitario_medio NUMERIC(12,4) NOT NULL DEFAULT 0,
+  ativo BOOLEAN DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE public.estoque_semiacabados (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  op_id TEXT,
+  numero_bobina TEXT,
+  setor_origem TEXT NOT NULL,
+  setor_destino TEXT,
+  peso_liquido_kg NUMERIC(12,2) NOT NULL,
+  largura_mm NUMERIC(8,2),
+  espessura_micras NUMERIC(8,2),
+  status TEXT DEFAULT 'DISPONIVEL',
+  data_fabricacao DATE DEFAULT CURRENT_DATE,
+  operador TEXT,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE public.estoque_acabados (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  codigo_lote TEXT NOT NULL,
+  op_id TEXT,
+  numero_op TEXT,
+  numero_pedido TEXT,
+  palete_id TEXT,
+  numero_palete TEXT,
+  cliente TEXT NOT NULL,
+  descricao_item TEXT NOT NULL,
+  material TEXT,
+  categoria_produto TEXT,
+  medidas TEXT,
+  origem TEXT DEFAULT 'MANUAL',
+  setor_origem TEXT,
+  numero_laudo TEXT,
+  status_qualidade TEXT DEFAULT 'PENDENTE',
+  peso_inicial_kg NUMERIC(12,2) NOT NULL DEFAULT 0,
+  peso_disponivel_kg NUMERIC(12,2) NOT NULL DEFAULT 0,
+  volumes_iniciais INTEGER NOT NULL DEFAULT 0,
+  volumes_disponiveis INTEGER NOT NULL DEFAULT 0,
+  unidades_iniciais INTEGER,
+  unidades_disponiveis INTEGER,
+  localizacao TEXT,
+  status TEXT DEFAULT 'DISPONIVEL',
+  reservado_para_cliente TEXT,
+  data_entrada DATE DEFAULT CURRENT_DATE,
+  observacoes TEXT,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE public.estoque_movimentacoes (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  tipo_movimento TEXT NOT NULL,
+  tipo_item TEXT NOT NULL,
+  item_id TEXT,
+  item_name TEXT,
+  item_nome TEXT,
+  op_id TEXT,
+  setor TEXT,
+  quantidade NUMERIC(12,2) NOT NULL,
+  unidade TEXT DEFAULT 'KG',
+  custo_unitario NUMERIC(12,4) DEFAULT 0,
+  documento_referencia TEXT,
+  observacao TEXT,
+  cliente_destino TEXT,
+  numero_nf TEXT,
+  transportadora TEXT,
+  volumes_movimentados INTEGER,
+  unidades_movimentadas INTEGER,
+  responsavel TEXT,
+  lote_acabado_id TEXT,
+  created_at TIMESTAMPTZ DEFAULT now()
+);
+
+CREATE TABLE public.custos_setor_config (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  setor TEXT NOT NULL,
+  custo_hora_maquina NUMERIC(10,2) NOT NULL DEFAULT 0,
+  custo_hora_homem NUMERIC(10,2) NOT NULL DEFAULT 0,
+  perda_padrao_tolerada_pct NUMERIC(5,2) DEFAULT 0,
+  updated_at TIMESTAMPTZ DEFAULT now(),
+  PRIMARY KEY (tenant_id, setor)
+);
+
+CREATE TABLE public.cadastros_apoio (
+  tenant_id UUID NOT NULL REFERENCES public.tenants(id) ON DELETE CASCADE DEFAULT public.default_current_tenant_id(),
+  id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+  tipo TEXT NOT NULL,
+  nome TEXT NOT NULL,
+  ativo BOOLEAN DEFAULT true,
+  created_at TIMESTAMPTZ DEFAULT now(),
+  UNIQUE (tenant_id, tipo, nome)
+);
+
+CREATE INDEX idx_app_storage_tenant_key ON public.app_storage (tenant_id, key);
+CREATE INDEX idx_insumos_tenant ON public.insumos (tenant_id, categoria);
+CREATE INDEX idx_wip_tenant_status ON public.estoque_semiacabados (tenant_id, status, op_id);
+CREATE INDEX idx_acabados_tenant_status ON public.estoque_acabados (tenant_id, status, op_id);
+CREATE INDEX idx_mov_tenant_date ON public.estoque_movimentacoes (tenant_id, created_at DESC);
+
+GRANT USAGE ON SCHEMA public TO authenticated, anon;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated;
+
+ALTER TABLE public.tenants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tenant_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tenant_subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.app_storage ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.maquinas ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.insumos ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.custos_setor_config ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.pedidos_op ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.apontamentos_producao ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.cadastros_apoio ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.estoque_semiacabados ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.estoque_movimentacoes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.estoque_acabados ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY rls_tenant_read ON public.tenants FOR SELECT TO authenticated
+  USING (id IN (SELECT tm.tenant_id FROM public.tenant_members tm WHERE tm.ativo = TRUE AND (tm.user_id = auth.uid() OR lower(tm.email) = lower(coalesce(auth.jwt() ->> 'email', '')))));
+CREATE POLICY rls_tenant_admin_update ON public.tenants FOR UPDATE TO authenticated USING (public.is_tenant_admin(id)) WITH CHECK (public.is_tenant_admin(id));
+CREATE POLICY rls_members_read ON public.tenant_members FOR SELECT TO authenticated
+  USING (user_id = auth.uid() OR lower(email) = lower(coalesce(auth.jwt() ->> 'email', '')) OR public.is_tenant_admin(tenant_id));
+CREATE POLICY rls_members_admin_write ON public.tenant_members FOR ALL TO authenticated USING (public.is_tenant_admin(tenant_id)) WITH CHECK (public.is_tenant_admin(tenant_id));
+CREATE POLICY rls_subs_admin_read ON public.tenant_subscriptions FOR SELECT TO authenticated USING (public.is_tenant_admin(tenant_id));
+CREATE POLICY rls_app_storage_tenant ON public.app_storage FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_maquinas_tenant ON public.maquinas FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_insumos_tenant ON public.insumos FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_custos_tenant ON public.custos_setor_config FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_pedidos_op_tenant ON public.pedidos_op FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_apontamentos_tenant ON public.apontamentos_producao FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_cadastros_apoio_tenant ON public.cadastros_apoio FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_wip_tenant ON public.estoque_semiacabados FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_mov_tenant ON public.estoque_movimentacoes FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+CREATE POLICY rls_acabados_tenant ON public.estoque_acabados FOR ALL TO authenticated USING (tenant_id IN (SELECT public.current_tenant_ids())) WITH CHECK (tenant_id IN (SELECT public.current_tenant_ids()));
+
+CREATE OR REPLACE FUNCTION public.consumir_bobina_wip_atomico(
+  p_bobina_id UUID, p_peso_consumido NUMERIC, p_baixa_total BOOLEAN,
+  p_op_id TEXT DEFAULT NULL, p_setor TEXT DEFAULT NULL, p_maquina_nome TEXT DEFAULT NULL, p_operador TEXT DEFAULT NULL
+)
+RETURNS public.estoque_semiacabados LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE v_bobina public.estoque_semiacabados; v_gasto NUMERIC; v_novo_saldo NUMERIC; v_finalizar BOOLEAN;
+BEGIN
+  SELECT * INTO v_bobina FROM public.estoque_semiacabados WHERE id = p_bobina_id AND tenant_id IN (SELECT public.current_tenant_ids()) FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Bobina WIP não encontrada ou sem permissão para esta fábrica.'; END IF;
+  v_gasto := LEAST(COALESCE(v_bobina.peso_liquido_kg, 0), GREATEST(0, COALESCE(p_peso_consumido, 0)));
+  v_novo_saldo := GREATEST(0, COALESCE(v_bobina.peso_liquido_kg, 0) - v_gasto);
+  v_finalizar := p_baixa_total OR v_novo_saldo <= 0.1;
+  UPDATE public.estoque_semiacabados SET peso_liquido_kg = CASE WHEN v_finalizar THEN 0 ELSE ROUND(v_novo_saldo, 2) END, status = CASE WHEN v_finalizar THEN 'CONSUMIDA' ELSE 'DISPONIVEL' END, updated_at = NOW() WHERE id = p_bobina_id RETURNING * INTO v_bobina;
+  INSERT INTO public.estoque_movimentacoes (tenant_id, tipo_movimento, tipo_item, op_id, setor, quantidade, documento_referencia, observacao)
+  VALUES (v_bobina.tenant_id, 'CONSUMO_PRODUCAO', 'SEMIACABADO', COALESCE(p_op_id, v_bobina.op_id), COALESCE(p_setor, v_bobina.setor_destino), v_gasto, v_bobina.numero_bobina, format('Consumo atômico (%.1f kg) na máquina %s (Op: %s)', v_gasto, COALESCE(p_maquina_nome, '-'), COALESCE(p_operador, '-')));
+  RETURN v_bobina;
+END;
+$$;
+
+COMMIT;`;
+
 export const SQL_NEW_SUPABASE_BOOTSTRAP_DDL = `-- ============================================================================
--- 1. CRIAÇÃO DE ESTRUTURA EM NOVO PROJETO SUPABASE (CONTINGÊNCIA / MIGRAÇÃO)
+-- 1. CRIAÇÃO DE ESTRUTURA EM NOVO PROJETO SUPABASE (EMPRESA ÚNICA)
 -- Rode este script primeiro no SQL Editor do NOVO projeto Supabase gratuito.
 -- Depois, crie seu usuário em Authentication -> Users para fazer login.
 -- ============================================================================
@@ -652,12 +1044,60 @@ function toSqlValue(v: unknown): string {
   return `'${String(v).replace(/'/g, "''")}'`;
 }
 
-function appendRelationalInserts(lines: string[], table: string, rowsData?: unknown[]): void {
+export function isMultiTenantBackupBundle(bundle: ContingencyRelationalBundle): boolean {
+  if (bundle.multiTenant) return true;
+  if (Array.isArray(bundle.tenants) && bundle.tenants.length > 0) return true;
+  if (Array.isArray(bundle.app_storage) && bundle.app_storage.some((r) => Boolean(r.tenant_id))) return true;
+  return false;
+}
+
+export function filterBackupBundleByTenant(
+  bundle: ContingencyRelationalBundle,
+  tenantId: string
+): ContingencyRelationalBundle {
+  const cleanId = tenantId.trim();
+  if (!cleanId) return bundle;
+  const keepByTenantId = <T,>(rows?: T[]): T[] => {
+    if (!Array.isArray(rows)) return [];
+    return rows.filter((row) => {
+      if (!row || typeof row !== "object") return false;
+      const tid = (row as { tenant_id?: unknown }).tenant_id;
+      return String(tid ?? "").trim() === cleanId;
+    });
+  };
+  return {
+    ...bundle,
+    multiTenant: true,
+    tenants: Array.isArray(bundle.tenants)
+      ? bundle.tenants.filter((t) => String((t as { id?: unknown })?.id ?? "").trim() === cleanId)
+      : [],
+    tenant_members: keepByTenantId(bundle.tenant_members),
+    tenant_subscriptions: keepByTenantId(bundle.tenant_subscriptions),
+    app_storage: keepByTenantId(bundle.app_storage),
+    insumos: keepByTenantId(bundle.insumos),
+    maquinas: keepByTenantId(bundle.maquinas),
+    custos_setor_config: keepByTenantId(bundle.custos_setor_config),
+    pedidos_op: keepByTenantId(bundle.pedidos_op),
+    apontamentos_producao: keepByTenantId(bundle.apontamentos_producao),
+    estoque_semiacabados: keepByTenantId(bundle.estoque_semiacabados),
+    estoque_acabados: keepByTenantId(bundle.estoque_acabados),
+    estoque_movimentacoes: keepByTenantId(bundle.estoque_movimentacoes),
+  };
+}
+
+function appendRelationalInserts(
+  lines: string[],
+  table: string,
+  rowsData?: unknown[],
+  preserveTenantId = false
+): void {
   if (!Array.isArray(rowsData) || rowsData.length === 0) return;
   lines.push(`-- Restaurando ${table} (${rowsData.length} registro(s))`);
   for (const rawRow of rowsData) {
     if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
-    const entries = Object.entries(rawRow as Record<string, unknown>).filter(([col]) => col !== "tenant_id");
+    const entries = Object.entries(rawRow as Record<string, unknown>).filter(([col]) =>
+      preserveTenantId ? true : col !== "tenant_id"
+    );
     if (entries.length === 0) continue;
     const cols = entries.map(([c]) => `"${c.replace(/"/g, "")}"`).join(", ");
     const vals = entries.map(([, v]) => toSqlValue(v)).join(", ");
@@ -665,7 +1105,49 @@ function appendRelationalInserts(lines: string[], table: string, rowsData?: unkn
   }
 }
 
+function appendMultiTenantIdentityInserts(statements: string[], bundle: ContingencyRelationalBundle): void {
+  if (Array.isArray(bundle.tenants)) {
+    for (const rawRow of bundle.tenants) {
+      if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
+      const entries = Object.entries(rawRow as Record<string, unknown>);
+      if (entries.length === 0) continue;
+      const cols = entries.map(([c]) => `"${c.replace(/"/g, "")}"`).join(", ");
+      const vals = entries.map(([, v]) => toSqlValue(v)).join(", ");
+      statements.push(
+        `INSERT INTO public.tenants (${cols}) VALUES (${vals}) ON CONFLICT (id) DO UPDATE SET nome_fantasia = EXCLUDED.nome_fantasia, status_assinatura = EXCLUDED.status_assinatura, plano_id = EXCLUDED.plano_id;`
+      );
+    }
+  }
+
+  if (Array.isArray(bundle.tenant_members)) {
+    for (const rawRow of bundle.tenant_members) {
+      if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
+      // Exclui user_id antigo para evitar erro de FK com auth.users do novo projeto;
+      // o trigger trg_sync_tenant_member_user_id vincula pelo e-mail automaticamente.
+      const entries = Object.entries(rawRow as Record<string, unknown>).filter(([col]) => col !== "user_id");
+      if (entries.length === 0) continue;
+      const cols = entries.map(([c]) => `"${c.replace(/"/g, "")}"`).join(", ");
+      const vals = entries.map(([, v]) => toSqlValue(v)).join(", ");
+      statements.push(
+        `INSERT INTO public.tenant_members (${cols}) VALUES (${vals}) ON CONFLICT (tenant_id, email) DO UPDATE SET role = EXCLUDED.role, setor_permitido = EXCLUDED.setor_permitido, ativo = EXCLUDED.ativo;`
+      );
+    }
+  }
+
+  if (Array.isArray(bundle.tenant_subscriptions)) {
+    for (const rawRow of bundle.tenant_subscriptions) {
+      if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
+      const entries = Object.entries(rawRow as Record<string, unknown>);
+      if (entries.length === 0) continue;
+      const cols = entries.map(([c]) => `"${c.replace(/"/g, "")}"`).join(", ");
+      const vals = entries.map(([, v]) => toSqlValue(v)).join(", ");
+      statements.push(`INSERT INTO public.tenant_subscriptions (${cols}) VALUES (${vals}) ON CONFLICT (tenant_id) DO NOTHING;`);
+    }
+  }
+}
+
 function collectRestoreStatements(bundle: ContingencyRelationalBundle): string[] {
+  const isMultiTenant = isMultiTenantBackupBundle(bundle);
   const statements: string[] = [
     "ALTER TABLE IF EXISTS public.estoque_semiacabados DROP CONSTRAINT IF EXISTS estoque_semiacabados_op_id_fkey;",
     "ALTER TABLE IF EXISTS public.apontamentos_producao DROP CONSTRAINT IF EXISTS apontamentos_producao_op_id_fkey;",
@@ -673,13 +1155,27 @@ function collectRestoreStatements(bundle: ContingencyRelationalBundle): string[]
     "ALTER TABLE IF EXISTS public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS item_nome TEXT;",
   ];
 
+  if (isMultiTenant) {
+    appendMultiTenantIdentityInserts(statements, bundle);
+  }
+
   if (Array.isArray(bundle.app_storage) && bundle.app_storage.length > 0) {
     for (const r of bundle.app_storage) {
-      statements.push(
-        `INSERT INTO public.app_storage (key, value, updated_at) VALUES (${toSqlValue(r.key)}, ${toSqlValue(
-          r.value
-        )}, ${toSqlValue(r.updated_at || new Date().toISOString())}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;`
-      );
+      if (isMultiTenant && r.tenant_id) {
+        statements.push(
+          `INSERT INTO public.app_storage (tenant_id, key, value, updated_at) VALUES (${toSqlValue(
+            r.tenant_id
+          )}, ${toSqlValue(r.key)}, ${toSqlValue(r.value)}, ${toSqlValue(
+            r.updated_at || new Date().toISOString()
+          )}) ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;`
+        );
+      } else {
+        statements.push(
+          `INSERT INTO public.app_storage (key, value, updated_at) VALUES (${toSqlValue(r.key)}, ${toSqlValue(
+            r.value
+          )}, ${toSqlValue(r.updated_at || new Date().toISOString())}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;`
+        );
+      }
     }
   }
 
@@ -698,12 +1194,20 @@ function collectRestoreStatements(bundle: ContingencyRelationalBundle): string[]
     if (!Array.isArray(data)) continue;
     for (const rawRow of data) {
       if (!rawRow || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
-      const entries = Object.entries(rawRow as Record<string, unknown>).filter(([col]) => col !== "tenant_id");
+      const entries = Object.entries(rawRow as Record<string, unknown>).filter(([col]) =>
+        isMultiTenant ? true : col !== "tenant_id"
+      );
       if (entries.length === 0) continue;
       const cols = entries.map(([c]) => `"${c.replace(/"/g, "")}"`).join(", ");
       const vals = entries.map(([, v]) => toSqlValue(v)).join(", ");
       statements.push(`INSERT INTO public.${table} (${cols}) VALUES (${vals}) ON CONFLICT DO NOTHING;`);
     }
+  }
+
+  if (isMultiTenant) {
+    statements.push(
+      "UPDATE public.tenant_members tm SET user_id = u.id FROM auth.users u WHERE tm.user_id IS NULL AND lower(tm.email) = lower(u.email);"
+    );
   }
 
   return statements;
@@ -755,9 +1259,10 @@ export function buildSqlRestoreChunksFromBackup(
 }
 
 export function buildSqlRestoreFromBackup(bundle: ContingencyRelationalBundle): string {
+  const isMultiTenant = isMultiTenantBackupBundle(bundle);
   const lines: string[] = [
     "-- ============================================================================",
-    "-- 2. RESTAURAÇÃO DE DADOS PARA NOVO BANCO SUPABASE CONTINGENCIAL",
+    `-- 2. RESTAURAÇÃO DE DADOS (${isMultiTenant ? "MULTI-EMPRESA / SAAS" : "EMPRESA ÚNICA"})`,
     "-- Execute APÓS rodar o script DDL de criação de tabelas no novo projeto.",
     "-- ============================================================================",
     "BEGIN;",
@@ -767,25 +1272,45 @@ export function buildSqlRestoreFromBackup(bundle: ContingencyRelationalBundle): 
     "ALTER TABLE IF EXISTS public.estoque_movimentacoes ADD COLUMN IF NOT EXISTS item_nome TEXT;",
   ];
 
+  if (isMultiTenant) {
+    appendMultiTenantIdentityInserts(lines, bundle);
+  }
+
   if (Array.isArray(bundle.app_storage) && bundle.app_storage.length > 0) {
     lines.push(`-- Restaurando app_storage (${bundle.app_storage.length} registro(s))`);
     for (const r of bundle.app_storage) {
-      lines.push(
-        `INSERT INTO public.app_storage (key, value, updated_at) VALUES (${toSqlValue(r.key)}, ${toSqlValue(
-          r.value
-        )}, ${toSqlValue(r.updated_at || new Date().toISOString())}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;`
-      );
+      if (isMultiTenant && r.tenant_id) {
+        lines.push(
+          `INSERT INTO public.app_storage (tenant_id, key, value, updated_at) VALUES (${toSqlValue(
+            r.tenant_id
+          )}, ${toSqlValue(r.key)}, ${toSqlValue(r.value)}, ${toSqlValue(
+            r.updated_at || new Date().toISOString()
+          )}) ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;`
+        );
+      } else {
+        lines.push(
+          `INSERT INTO public.app_storage (key, value, updated_at) VALUES (${toSqlValue(r.key)}, ${toSqlValue(
+            r.value
+          )}, ${toSqlValue(r.updated_at || new Date().toISOString())}) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at;`
+        );
+      }
     }
   }
 
-  appendRelationalInserts(lines, "maquinas", bundle.maquinas);
-  appendRelationalInserts(lines, "custos_setor_config", bundle.custos_setor_config);
-  appendRelationalInserts(lines, "insumos", bundle.insumos);
-  appendRelationalInserts(lines, "pedidos_op", bundle.pedidos_op);
-  appendRelationalInserts(lines, "apontamentos_producao", bundle.apontamentos_producao);
-  appendRelationalInserts(lines, "estoque_semiacabados", bundle.estoque_semiacabados);
-  appendRelationalInserts(lines, "estoque_acabados", bundle.estoque_acabados);
-  appendRelationalInserts(lines, "estoque_movimentacoes", bundle.estoque_movimentacoes);
+  appendRelationalInserts(lines, "maquinas", bundle.maquinas, isMultiTenant);
+  appendRelationalInserts(lines, "custos_setor_config", bundle.custos_setor_config, isMultiTenant);
+  appendRelationalInserts(lines, "insumos", bundle.insumos, isMultiTenant);
+  appendRelationalInserts(lines, "pedidos_op", bundle.pedidos_op, isMultiTenant);
+  appendRelationalInserts(lines, "apontamentos_producao", bundle.apontamentos_producao, isMultiTenant);
+  appendRelationalInserts(lines, "estoque_semiacabados", bundle.estoque_semiacabados, isMultiTenant);
+  appendRelationalInserts(lines, "estoque_acabados", bundle.estoque_acabados, isMultiTenant);
+  appendRelationalInserts(lines, "estoque_movimentacoes", bundle.estoque_movimentacoes, isMultiTenant);
+
+  if (isMultiTenant) {
+    lines.push(
+      "UPDATE public.tenant_members tm SET user_id = u.id FROM auth.users u WHERE tm.user_id IS NULL AND lower(tm.email) = lower(u.email);"
+    );
+  }
 
   lines.push("COMMIT;");
   return lines.join("\n");
@@ -816,6 +1341,11 @@ export async function pushBackupBundleDirectToSupabase(params: {
   bundle: ContingencyRelationalBundle;
   onProgress?: (msg: string) => void;
 }): Promise<{ restoredTables: string[]; totalRows: number }> {
+  if (isMultiTenantBackupBundle(params.bundle)) {
+    throw new Error(
+      "Backup Multi-Empresa (SaaS) detectado! Para preservar o isolamento de cada empresa (tenants e tenant_id) sem misturar dados e sem bloqueio de RLS, use o botão 'Dividir em Partes Pequenas (para SQL Editor)' e execute no SQL Editor do novo Supabase."
+    );
+  }
   const cleanUrl = params.url.trim().replace(/\/+$/, "");
   const cleanKey = params.anonKey.trim();
   const cleanEmail = params.email.trim();
